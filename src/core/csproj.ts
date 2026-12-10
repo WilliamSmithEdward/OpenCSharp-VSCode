@@ -333,7 +333,7 @@ export function implicitGlobalUsings(sdk?: string): string[] {
     'System.Threading',
     'System.Threading.Tasks',
   ];
-  if (sdk && /Microsoft\.NET\.Sdk\.Web/i.test(sdk)) {
+  if (sdk && /^Microsoft\.NET\.Sdk\.Web(?:\/|$)/i.test(sdk.trim())) {
     base.push(
       'Microsoft.AspNetCore.Builder',
       'Microsoft.AspNetCore.Hosting',

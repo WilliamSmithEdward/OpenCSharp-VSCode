@@ -3,7 +3,7 @@
  * `.csproj` project files, and open unsaved editors.
  */
 import { existsSync } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import * as vscode from 'vscode';
@@ -545,9 +545,15 @@ export class Workspace implements vscode.Disposable {
     try {
       let text: string;
       if (uri.scheme === 'file') {
-        const st = await stat(uri.fsPath);
-        if (st.size > maxSize) return;
-        const buf = await readFile(uri.fsPath);
+        const fh = await open(uri.fsPath, 'r');
+        let buf: Buffer;
+        try {
+          const st = await fh.stat();
+          if (st.size > maxSize) return;
+          buf = await fh.readFile();
+        } finally {
+          await fh.close();
+        }
         if (buf.byteLength > maxSize) return;
         text = decodeSource(buf);
       } else {

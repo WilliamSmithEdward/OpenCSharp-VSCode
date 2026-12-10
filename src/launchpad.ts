@@ -2,9 +2,8 @@
  * OpenCSharp Launchpad sidebar view and .NET SDK / project action commands.
  */
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import * as vscode from 'vscode';
@@ -313,6 +312,16 @@ export async function resolveRunnableProject(
   return undefined;
 }
 
+const looseRunDirs = new Map<string, string>();
+
+async function ensureLooseRunDir(key: string): Promise<string> {
+  const existing = looseRunDirs.get(key);
+  if (existing) return existing;
+  const dir = await mkdtemp(join(tmpdir(), 'opencsharp-run-'));
+  looseRunDirs.set(key, dir);
+  return dir;
+}
+
 /**
  * Prepares `dotnet run` arguments for a standalone `.cs` file or untitled C# scratch buffer.
  * Uses native `dotnet run <file.cs>` on .NET 10+ and a cached ephemeral `.csproj` wrapper on .NET 6-9.
@@ -332,9 +341,7 @@ export async function prepareLooseFileRun(
   }
 
   const key = isFile ? doc.uri.fsPath : doc.uri.toString();
-  const hash = createHash('sha1').update(key).digest('hex').slice(0, 12);
-  const tempDir = join(tmpdir(), 'opencsharp-run', hash);
-  await mkdir(tempDir, { recursive: true });
+  const tempDir = await ensureLooseRunDir(key);
 
   const hasFileDirectives = /^#:/m.test(sourceText);
   let compileTarget: string;

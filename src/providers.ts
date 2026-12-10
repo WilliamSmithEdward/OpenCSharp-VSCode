@@ -1,0 +1,1159 @@
+/**
+ * Thin VS Code language provider adapters bridging VS Code APIs to `src/core/`.
+ */
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
+import * as vscode from 'vscode';
+import { addUsingEdit, codeActions, organizeUsings, unusedUsingTargets } from './core/actions';
+import { walk } from './core/ast';
+import { checkDoc } from './core/checks';
+import { compileErrors } from './core/compile';
+import { isRunnableProject } from './core/csproj';
+import { formatCSharp, formatCSharpRange } from './core/format';
+import { globToRegExp, matchesAny } from './core/glob';
+import { KEYWORDS } from './core/lexer';
+import { namespaceForPath } from './core/move';
+import { documentLinks, foldingRanges, selectionRanges } from './core/ranges';
+import {
+  entryPointSpan, openDoc, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES, type CompletionEntry, type Doc,
+} from './core/service';
+import type { Sym } from './core/symbols';
+import { versionErrors } from './core/versions';
+import type { ToolsController } from './tools';
+import { decodeSource, offsetOf, rangeOf, type Text, type Workspace } from './workspace';
+
+export const SELECTOR: vscode.DocumentSelector = { language: 'csharp' };
+
+const LEGEND = new vscode.SemanticTokensLegend(
+  [...SEMANTIC_TOKEN_TYPES],
+  [...SEMANTIC_TOKEN_MODIFIERS],
+);
+
+function mapCompletionKind(k: CompletionEntry['kind']): vscode.CompletionItemKind {
+  switch (k) {
+    case 'class': return vscode.CompletionItemKind.Class;
+    case 'struct': return vscode.CompletionItemKind.Struct;
+    case 'interface': return vscode.CompletionItemKind.Interface;
+    case 'enum': return vscode.CompletionItemKind.Enum;
+    case 'enumMember': return vscode.CompletionItemKind.EnumMember;
+    case 'method': return vscode.CompletionItemKind.Method;
+    case 'property': return vscode.CompletionItemKind.Property;
+    case 'field': return vscode.CompletionItemKind.Field;
+    case 'const': return vscode.CompletionItemKind.Constant;
+    case 'event': return vscode.CompletionItemKind.Event;
+    case 'param':
+    case 'variable': return vscode.CompletionItemKind.Variable;
+    case 'namespace': return vscode.CompletionItemKind.Module;
+    case 'snippet': return vscode.CompletionItemKind.Snippet;
+    default: return vscode.CompletionItemKind.Keyword;
+  }
+}
+
+function mapSymbolKind(k: Sym['kind']): vscode.SymbolKind {
+  switch (k) {
+    case 'namespace': return vscode.SymbolKind.Namespace;
+    case 'class':
+    case 'record':
+    case 'delegate': return vscode.SymbolKind.Class;
+    case 'struct': return vscode.SymbolKind.Struct;
+    case 'interface': return vscode.SymbolKind.Interface;
+    case 'enum': return vscode.SymbolKind.Enum;
+    case 'enumMember': return vscode.SymbolKind.EnumMember;
+    case 'constructor': return vscode.SymbolKind.Constructor;
+    case 'method': return vscode.SymbolKind.Method;
+    case 'property': return vscode.SymbolKind.Property;
+    case 'const': return vscode.SymbolKind.Constant;
+    case 'event': return vscode.SymbolKind.Event;
+    default: return vscode.SymbolKind.Field;
+  }
+}
+
+function toLocation(doc: Text | undefined, uriStr: string, span: { start: number; end: number }, fallbackSrc?: string): vscode.Location {
+  const uri = vscode.Uri.parse(uriStr);
+  if (doc) return new vscode.Location(uri, rangeOf(doc, span));
+  if (fallbackSrc !== undefined) return new vscode.Location(uri, rangeOf({ src: fallbackSrc }, span));
+  return new vscode.Location(uri, new vscode.Range(0, 0, 0, 0));
+}
+
+export function registerTodos(workspace: Workspace): { disposables: vscode.Disposable[]; shown: Map<string, vscode.Range[]> } {
+  const shown = new Map<string, vscode.Range[]>();
+  const deco = vscode.window.createTextEditorDecorationType({
+    color: new vscode.ThemeColor('opencsharp.todoForeground'),
+    fontWeight: 'bold',
+    overviewRulerColor: new vscode.ThemeColor('opencsharp.todoForeground'),
+    overviewRulerLane: vscode.OverviewRulerLane.Right,
+  });
+
+  const update = (editor: vscode.TextEditor | undefined): void => {
+    if (!editor || editor.document.languageId !== 'csharp') return;
+    const keywords = vscode.workspace.getConfiguration('opencsharp', editor.document.uri)
+      .get<string[]>('todo.keywords', ['TODO', 'FIXME', 'HACK', 'XXX', 'BUG']);
+    if (keywords.length === 0) {
+      shown.set(editor.document.uri.toString(), []);
+      editor.setDecorations(deco, []);
+      return;
+    }
+    const doc = workspace.doc(editor.document);
+    const escaped = keywords.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).filter(Boolean);
+    if (escaped.length === 0) return;
+    const re = new RegExp(`\\b(?:${escaped.join('|')})\\b`, 'g');
+    const ranges: vscode.Range[] = [];
+    for (const c of doc.comments) {
+      if (c.kind === 'directive') continue;
+      for (const m of c.text.matchAll(re)) {
+        const s = c.start + (m.index ?? 0);
+        ranges.push(rangeOf(doc, { start: s, end: s + m[0].length }));
+      }
+    }
+    shown.set(editor.document.uri.toString(), ranges);
+    editor.setDecorations(deco, ranges);
+  };
+
+  for (const ed of vscode.window.visibleTextEditors) update(ed);
+
+  const todoTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const scheduleTodo = (ed: vscode.TextEditor): void => {
+    const key = ed.document.uri.toString();
+    const prev = todoTimers.get(key);
+    if (prev) clearTimeout(prev);
+    todoTimers.set(key, setTimeout(() => {
+      todoTimers.delete(key);
+      if (vscode.window.visibleTextEditors.includes(ed)) update(ed);
+    }, 150));
+  };
+
+  return {
+    shown,
+    disposables: [
+      deco,
+      new vscode.Disposable(() => {
+        for (const t of todoTimers.values()) clearTimeout(t);
+        todoTimers.clear();
+      }),
+      vscode.window.onDidChangeActiveTextEditor(update),
+      vscode.workspace.onDidChangeTextDocument((e) => {
+        if (e.document.languageId !== 'csharp') return;
+        const ed = vscode.window.visibleTextEditors.find((v) => v.document === e.document);
+        if (ed) scheduleTodo(ed);
+      }),
+      vscode.workspace.onDidCloseTextDocument((d) => {
+        const key = d.uri.toString();
+        const prev = todoTimers.get(key);
+        if (prev) { clearTimeout(prev); todoTimers.delete(key); }
+        shown.delete(key);
+      }),
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration('opencsharp.todo.keywords')) {
+          for (const ed of vscode.window.visibleTextEditors) update(ed);
+        }
+      }),
+    ],
+  };
+}
+
+export function registerProviders(workspace: Workspace, tools: ToolsController): vscode.Disposable[] {
+  const diags = vscode.languages.createDiagnosticCollection('OpenCSharp');
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
+  statusBar.command = 'opencsharp.openSettings';
+  const tfmStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 89);
+  tfmStatusBar.command = 'opencsharp.selectTargetFramework';
+
+  const updateStatusBar = (): void => {
+    const ed = vscode.window.activeTextEditor;
+    if (!ed || ed.document.languageId !== 'csharp') {
+      statusBar.hide();
+      tfmStatusBar.hide();
+      return;
+    }
+    const ver = workspace.targetVersion(ed.document.uri);
+    const verText = ver ? `C# ${ver}` : 'C#';
+    const fileCount = workspace.workspaceFileCount;
+    statusBar.text = `$(symbol-class) ${verText} · ${fileCount} files`;
+    statusBar.tooltip = vscode.l10n.t('OpenCSharp: {0} files, {1} symbols indexed', fileCount, workspace.index.symbolCount);
+    statusBar.show();
+
+    const tfms = workspace.availableTfms();
+    if (tfms.length > 1) {
+      const active = workspace.activeTfm ?? tfms[0];
+      tfmStatusBar.text = `$(layers) ${active}`;
+      tfmStatusBar.tooltip = vscode.l10n.t('Click to switch active TargetFramework ({0})', tfms.join(', '));
+      tfmStatusBar.show();
+    } else {
+      tfmStatusBar.hide();
+    }
+  };
+
+  const diagExcludeCache = new Map<string, RegExp[]>();
+  const getDiagExcludes = (cfg: vscode.WorkspaceConfiguration): RegExp[] => {
+    const globs = cfg.get<string[]>('diagnostics.exclude', ['**/bin/**', '**/obj/**', '**/*.Designer.cs', '**/*.g.cs', '**/*.g.i.cs']);
+    const key = globs.join('\0');
+    let list = diagExcludeCache.get(key);
+    if (!list) {
+      list = globs.map(globToRegExp);
+      diagExcludeCache.set(key, list);
+    }
+    return list;
+  };
+
+  const computeDiagnosticsForDoc = (uri: vscode.Uri, doc: Doc): void => {
+    const cfg = vscode.workspace.getConfiguration('opencsharp', uri);
+    if (!cfg.get<boolean>('diagnostics.enable', true)) {
+      diags.delete(uri);
+      return;
+    }
+    if (matchesAny(uri.fsPath || uri.path, getDiagExcludes(cfg))) {
+      diags.delete(uri);
+      return;
+    }
+
+    const out: vscode.Diagnostic[] = [];
+
+    for (const e of doc.errors) {
+      const d = new vscode.Diagnostic(rangeOf(doc, e), e.message, vscode.DiagnosticSeverity.Error);
+      d.source = 'OpenCSharp';
+      d.code = 'syntax';
+      out.push(d);
+    }
+
+    if (doc.errors.length === 0) {
+      for (const ce of compileErrors(doc.ast)) {
+        const d = new vscode.Diagnostic(rangeOf(doc, ce), ce.message, vscode.DiagnosticSeverity.Error);
+        d.source = 'OpenCSharp';
+        d.code = 'compile';
+        out.push(d);
+      }
+
+      const targetVer = workspace.targetVersion(uri);
+      if (targetVer) {
+        for (const ve of versionErrors(doc.ast, doc.tokens, targetVer)) {
+          const d = new vscode.Diagnostic(rangeOf(doc, ve), ve.message, vscode.DiagnosticSeverity.Error);
+          d.source = 'OpenCSharp';
+          d.code = 'lang-version';
+          out.push(d);
+        }
+      }
+
+      const problems = checkDoc(doc, workspace.service, {
+        problems: cfg.get<boolean>('diagnostics.problems', true),
+        severity: cfg.get<Record<string, string>>('diagnostics.severity', {}),
+      });
+      for (const p of problems) {
+        const sev = p.severity === 'error'
+          ? vscode.DiagnosticSeverity.Error
+          : p.severity === 'warning'
+            ? vscode.DiagnosticSeverity.Warning
+            : p.severity === 'information'
+              ? vscode.DiagnosticSeverity.Information
+              : vscode.DiagnosticSeverity.Hint;
+        const d = new vscode.Diagnostic(rangeOf(doc, p.span), p.message, sev);
+        d.source = 'OpenCSharp';
+        d.code = p.code;
+        if (p.unnecessary) d.tags = [vscode.DiagnosticTag.Unnecessary];
+        if (p.deprecated) d.tags = [...(d.tags ?? []), vscode.DiagnosticTag.Deprecated];
+        out.push(d);
+      }
+    }
+
+    diags.set(uri, out);
+  };
+
+  const computeDiagnostics = (document: vscode.TextDocument): void => {
+    if (document.languageId !== 'csharp') return;
+    computeDiagnosticsForDoc(document.uri, workspace.doc(document));
+  };
+
+  let wsSweepTicket = 0;
+  let wsSweepTimer: ReturnType<typeof setTimeout> | undefined;
+  const sweepWorkspaceDiagnostics = async (): Promise<void> => {
+    const scope = vscode.workspace.getConfiguration('opencsharp').get<string>('diagnostics.scope', 'open');
+    if (scope !== 'workspace') return;
+    const ticket = ++wsSweepTicket;
+    const openUris = new Set(vscode.workspace.textDocuments.filter((d) => d.languageId === 'csharp').map((d) => d.uri.toString()));
+    let processed = 0;
+    for (const [uriStr, info] of workspace.index.files) {
+      if (ticket !== wsSweepTicket) return;
+      if (info.isStub || openUris.has(uriStr)) continue;
+      const uri = vscode.Uri.parse(uriStr);
+      if (uri.scheme !== 'file') continue;
+      try {
+        const text = decodeSource(await readFile(uri.fsPath));
+        if (ticket !== wsSweepTicket) return;
+        computeDiagnosticsForDoc(uri, openDoc(uriStr, text, false, workspace.activeDefines(uri)));
+      } catch {
+        // Ignore transient read errors
+      }
+      if (++processed % 25 === 0) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    }
+  };
+  const scheduleWorkspaceSweep = (): void => {
+    if (wsSweepTimer) clearTimeout(wsSweepTimer);
+    wsSweepTimer = setTimeout(() => {
+      wsSweepTimer = undefined;
+      void sweepWorkspaceDiagnostics();
+    }, 500);
+  };
+
+  const diagTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const scheduleDiag = (document: vscode.TextDocument): void => {
+    const key = document.uri.toString();
+    const prev = diagTimers.get(key);
+    if (prev) clearTimeout(prev);
+    diagTimers.set(key, setTimeout(() => {
+      diagTimers.delete(key);
+      computeDiagnostics(document);
+    }, 120));
+  };
+
+  const refreshOpenDiagnostics = (skipUri?: string): void => {
+    for (const td of vscode.workspace.textDocuments) {
+      if (td.languageId === 'csharp' && td.uri.toString() !== skipUri) computeDiagnostics(td);
+    }
+    scheduleWorkspaceSweep();
+    updateStatusBar();
+  };
+
+  const resolveTextForUri = async (uriStr: string, cache?: Map<string, Text | undefined>): Promise<Text | undefined> => {
+    if (cache?.has(uriStr)) return cache.get(uriStr);
+    const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+    if (openTd) {
+      const d = workspace.doc(openTd);
+      cache?.set(uriStr, d);
+      return d;
+    }
+    try {
+      const uri = vscode.Uri.parse(uriStr);
+      const src = uri.scheme === 'file'
+        ? decodeSource(await readFile(uri.fsPath))
+        : decodeSource(await vscode.workspace.fs.readFile(uri));
+      const text: Text = { src };
+      cache?.set(uriStr, text);
+      return text;
+    } catch {
+      cache?.set(uriStr, undefined);
+      return undefined;
+    }
+  };
+
+  const resolveDocForUri = async (uriStr: string): Promise<Doc | undefined> => {
+    const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+    if (openTd) return workspace.doc(openTd);
+    const text = await resolveTextForUri(uriStr);
+    if (!text) return undefined;
+    const uri = vscode.Uri.parse(uriStr);
+    return openDoc(uriStr, text.src, false, workspace.activeDefines(uri));
+  };
+
+  const toLocations = async (hits: readonly { uri: string; span: { start: number; end: number } }[], cache = new Map<string, Text | undefined>()): Promise<vscode.Location[]> => {
+    const out: vscode.Location[] = [];
+    for (const h of hits) {
+      const d = await resolveTextForUri(h.uri, cache);
+      out.push(toLocation(d, h.uri, h.span));
+    }
+    return out;
+  };
+
+  const encodeSemanticTokens = (doc: Doc, range?: vscode.Range): vscode.SemanticTokens => {
+    const span = range ? { start: offsetOf(doc, range.start), end: offsetOf(doc, range.end) } : undefined;
+    const entries = workspace.service.semanticTokens(doc, span);
+    const builder = new vscode.SemanticTokensBuilder(LEGEND);
+    for (const e of entries) {
+      const r = rangeOf(doc, { start: e.start, end: e.start + e.length });
+      if (r.start.line === r.end.line) {
+        builder.push(r.start.line, r.start.character, e.length, e.type, e.modifiers);
+      }
+    }
+    return builder.build();
+  };
+
+  const disposables: vscode.Disposable[] = [
+    diags,
+    statusBar,
+    tfmStatusBar,
+    new vscode.Disposable(() => {
+      for (const t of diagTimers.values()) clearTimeout(t);
+      diagTimers.clear();
+      if (wsSweepTimer) clearTimeout(wsSweepTimer);
+    }),
+    vscode.window.onDidChangeActiveTextEditor(() => updateStatusBar()),
+    workspace.onDidChange(() => refreshOpenDiagnostics()),
+    workspace.onDidChangeDeclarations((changedUri) => refreshOpenDiagnostics(changedUri)),
+    vscode.workspace.onDidOpenTextDocument((d) => {
+      if (d.languageId === 'csharp') computeDiagnostics(d);
+    }),
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      if (e.document.languageId === 'csharp') scheduleDiag(e.document);
+    }),
+    vscode.workspace.onDidCloseTextDocument((d) => {
+      const key = d.uri.toString();
+      const pending = diagTimers.get(key);
+      if (pending) { clearTimeout(pending); diagTimers.delete(key); }
+      const scope = vscode.workspace.getConfiguration('opencsharp', d.uri).get<string>('diagnostics.scope', 'open');
+      if (scope !== 'workspace' || d.uri.scheme !== 'file') {
+        diags.delete(d.uri);
+      }
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('opencsharp.diagnostics') || e.affectsConfiguration('opencsharp.csharp')) {
+        diagExcludeCache.clear();
+        diags.clear();
+        refreshOpenDiagnostics();
+      }
+    }),
+
+    // 1. Hover
+    vscode.languages.registerHoverProvider(SELECTOR, {
+      provideHover(document, position) {
+        const doc = workspace.doc(document);
+        const h = workspace.service.hover(doc, document.offsetAt(position));
+        if (!h) return undefined;
+        const md = new vscode.MarkdownString(h.markdown);
+        md.isTrusted = false;
+        return new vscode.Hover(md, rangeOf(doc, h.span));
+      },
+    }),
+
+    // 2. Completion
+    vscode.languages.registerCompletionItemProvider(SELECTOR, {
+      provideCompletionItems(document, position) {
+        const doc = workspace.doc(document);
+        const items = workspace.service.complete(doc, document.offsetAt(position));
+        return items.map((c) => {
+          const item = new vscode.CompletionItem(c.label, mapCompletionKind(c.kind));
+          if (c.detail) item.detail = c.detail;
+          if (c.doc) item.documentation = new vscode.MarkdownString(c.doc);
+          if (c.sortText) item.sortText = c.sortText;
+          if (c.deprecated) item.tags = [vscode.CompletionItemTag.Deprecated];
+          if (c.insertText) {
+            item.insertText = c.isSnippet ? new vscode.SnippetString(c.insertText) : c.insertText;
+          }
+          const extraEdits: vscode.TextEdit[] = [];
+          if (c.autoUsing) {
+            const edit = addUsingEdit(doc, c.autoUsing);
+            if (edit) extraEdits.push(vscode.TextEdit.replace(rangeOf(doc, edit.span), edit.newText));
+          }
+          if (c.additionalEdits) {
+            for (const ed of c.additionalEdits) {
+              extraEdits.push(vscode.TextEdit.replace(rangeOf(doc, ed.span), ed.newText));
+            }
+          }
+          if (extraEdits.length > 0) item.additionalTextEdits = extraEdits;
+          return item;
+        });
+      },
+    }, '.', ':', ' ', '[', '/'),
+
+    // 3. Signature Help
+    vscode.languages.registerSignatureHelpProvider(SELECTOR, {
+      provideSignatureHelp(document, position) {
+        const doc = workspace.doc(document);
+        const res = workspace.service.signatureHelp(doc, document.offsetAt(position));
+        if (!res || res.signatures.length === 0) return undefined;
+        const help = new vscode.SignatureHelp();
+        help.signatures = res.signatures.map((sig) => {
+          const info = new vscode.SignatureInformation(sig.label, sig.doc ? new vscode.MarkdownString(sig.doc) : undefined);
+          info.parameters = sig.params.map((p) => new vscode.ParameterInformation(p.label, p.doc));
+          return info;
+        });
+        help.activeSignature = res.activeSignature;
+        help.activeParameter = res.activeParam;
+        return help;
+      },
+    }, '(', ','),
+
+    // 4. Definition
+    vscode.languages.registerDefinitionProvider(SELECTOR, {
+      provideDefinition(document, position) {
+        const doc = workspace.doc(document);
+        return toLocations(workspace.service.definition(doc, document.offsetAt(position)));
+      },
+    }),
+
+    // 5. Declaration
+    vscode.languages.registerDeclarationProvider(SELECTOR, {
+      provideDeclaration(document, position) {
+        const doc = workspace.doc(document);
+        return toLocations(workspace.service.declaration(doc, document.offsetAt(position)));
+      },
+    }),
+
+    // 6. Type Definition
+    vscode.languages.registerTypeDefinitionProvider(SELECTOR, {
+      provideTypeDefinition(document, position) {
+        const doc = workspace.doc(document);
+        return toLocations(workspace.service.typeDefinition(doc, document.offsetAt(position)));
+      },
+    }),
+
+    // 7. Implementation
+    vscode.languages.registerImplementationProvider(SELECTOR, {
+      provideImplementation(document, position) {
+        const doc = workspace.doc(document);
+        return toLocations(workspace.service.implementations(doc, document.offsetAt(position)));
+      },
+    }),
+
+    // 8. References
+    vscode.languages.registerReferenceProvider(SELECTOR, {
+      async provideReferences(document, position, context) {
+        const doc = workspace.doc(document);
+        const offset = document.offsetAt(position);
+        const res = workspace.service.resolve(doc, offset);
+        const name = res?.sym?.name ?? res?.local?.name;
+        if (!name) return [];
+        const docs = res?.local ? [doc] : await workspace.candidateDocs(name);
+        return toLocations(workspace.service.references(doc, offset, () => docs, context.includeDeclaration));
+      },
+    }),
+
+    // 9. Document Highlights
+    vscode.languages.registerDocumentHighlightProvider(SELECTOR, {
+      provideDocumentHighlights(document, position) {
+        const doc = workspace.doc(document);
+        return workspace.service.highlights(doc, document.offsetAt(position)).map((h) =>
+          new vscode.DocumentHighlight(rangeOf(doc, h.span), h.write ? vscode.DocumentHighlightKind.Write : vscode.DocumentHighlightKind.Read)
+        );
+      },
+    }),
+
+    // 10. Document Symbols
+    vscode.languages.registerDocumentSymbolProvider(SELECTOR, {
+      provideDocumentSymbols(document) {
+        const doc = workspace.doc(document);
+        const symDetail = (s: Sym): string => {
+          if (s.kind === 'method' || s.kind === 'constructor') {
+            const ps = (s.params ?? []).map((p) => p.type ? `${p.type} ${p.name}` : p.name).join(', ');
+            return s.kind === 'method' && s.type ? `(${ps}) -> ${s.type}` : `(${ps})`;
+          }
+          return s.type ?? '';
+        };
+        const toSym = (s: Sym): vscode.DocumentSymbol => {
+          const ds = new vscode.DocumentSymbol(s.name, symDetail(s), mapSymbolKind(s.kind), rangeOf(doc, s.span), rangeOf(doc, s.nameSpan));
+          if (s.members) ds.children = s.members.map(toSym);
+          return ds;
+        };
+        return doc.info.symbols.map(toSym);
+      },
+    }),
+
+    // 11. Workspace Symbols
+    vscode.languages.registerWorkspaceSymbolProvider({
+      async provideWorkspaceSymbols(query) {
+        workspace.flush();
+        const syms = workspace.service.workspaceSymbols(query);
+        const cache = new Map<string, Text | undefined>();
+        const out: vscode.SymbolInformation[] = [];
+        for (const s of syms) {
+          const d = await resolveTextForUri(s.uri, cache);
+          out.push(new vscode.SymbolInformation(s.name, mapSymbolKind(s.kind), s.container ?? s.namespace, toLocation(d, s.uri, s.nameSpan)));
+        }
+        return out;
+      },
+    }),
+
+    // 12 & 13. Semantic Tokens (Full + Range)
+    vscode.languages.registerDocumentSemanticTokensProvider(SELECTOR, {
+      provideDocumentSemanticTokens(document) {
+        return encodeSemanticTokens(workspace.doc(document));
+      },
+    }, LEGEND),
+    vscode.languages.registerDocumentRangeSemanticTokensProvider(SELECTOR, {
+      provideDocumentRangeSemanticTokens(document, range) {
+        return encodeSemanticTokens(workspace.doc(document), range);
+      },
+    }, LEGEND),
+
+    // 14. Inlay Hints
+    vscode.languages.registerInlayHintsProvider(SELECTOR, {
+      provideInlayHints(document, range) {
+        const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
+        const doc = workspace.doc(document);
+        const hints = workspace.service.inlayHints(
+          doc,
+          {
+            parameterNames: cfg.get<'none' | 'literals' | 'all'>('inlayHints.parameterNames', 'literals'),
+            varTypes: cfg.get<boolean>('inlayHints.varTypes', false),
+            returnTypes: cfg.get<boolean>('inlayHints.returnTypes', false),
+          },
+          { start: document.offsetAt(range.start), end: document.offsetAt(range.end) },
+        );
+        return hints.map((h) => {
+          const pos = rangeOf(doc, { start: h.offset, end: h.offset }).start;
+          const hint = new vscode.InlayHint(pos, h.label, h.kind === 'type' ? vscode.InlayHintKind.Type : vscode.InlayHintKind.Parameter);
+          hint.paddingRight = h.kind === 'parameter';
+          if (h.insertText) {
+            hint.textEdits = [vscode.TextEdit.insert(pos, h.insertText)];
+          }
+          return hint;
+        });
+      },
+    }),
+
+    // 15. Type Hierarchy
+    vscode.languages.registerTypeHierarchyProvider(SELECTOR, {
+      async prepareTypeHierarchy(document, position) {
+        const doc = workspace.doc(document);
+        const res = workspace.service.resolve(doc, document.offsetAt(position));
+        const s = res?.sym;
+        if (!s || !['class', 'struct', 'interface', 'enum', 'record', 'delegate'].includes(s.kind)) return undefined;
+        const targetDoc = s.uri === doc.uri ? doc : await resolveTextForUri(s.uri);
+        const fullRange = targetDoc ? rangeOf(targetDoc, s.span) : new vscode.Range(0, 0, 0, 0);
+        const selRange = targetDoc ? rangeOf(targetDoc, s.nameSpan) : fullRange;
+        return new vscode.TypeHierarchyItem(mapSymbolKind(s.kind), s.name, s.container ?? s.namespace, vscode.Uri.parse(s.uri), fullRange, selRange);
+      },
+      async provideTypeHierarchySupertypes(item) {
+        const sym = workspace.index.byFqnAll(item.detail ? `${item.detail}.${item.name}` : item.name)[0];
+        if (!sym) return [];
+        const cache = new Map<string, Text | undefined>();
+        const out: vscode.TypeHierarchyItem[] = [];
+        const seen = new Set<string>([sym.fqn]);
+        // Return direct bases only (VS Code expands supertypes recursively)
+        const parts = workspace.index.byFqnAll(sym.fqn);
+        for (const p of parts.length ? parts : [sym]) {
+          const pFile = workspace.index.files.get(p.uri);
+          for (const rawBase of p.bases ?? []) {
+            const base = workspace.index.resolveType(rawBase, pFile, p.container ?? p.namespace);
+            if (!base || seen.has(base.fqn)) continue;
+            seen.add(base.fqn);
+            const d = await resolveTextForUri(base.uri, cache);
+            const full = d ? rangeOf(d, base.span) : new vscode.Range(0, 0, 0, 0);
+            const sel = d ? rangeOf(d, base.nameSpan) : full;
+            out.push(new vscode.TypeHierarchyItem(mapSymbolKind(base.kind), base.name, base.container ?? base.namespace, vscode.Uri.parse(base.uri), full, sel));
+          }
+        }
+        return out;
+      },
+      async provideTypeHierarchySubtypes(item) {
+        const sym = workspace.index.byFqnAll(item.detail ? `${item.detail}.${item.name}` : item.name)[0];
+        if (!sym) return [];
+        const cache = new Map<string, Text | undefined>();
+        const out: vscode.TypeHierarchyItem[] = [];
+        for (const sub of workspace.index.subtypesOf(sym)) {
+          const d = await resolveTextForUri(sub.uri, cache);
+          const full = d ? rangeOf(d, sub.span) : new vscode.Range(0, 0, 0, 0);
+          const sel = d ? rangeOf(d, sub.nameSpan) : full;
+          out.push(new vscode.TypeHierarchyItem(mapSymbolKind(sub.kind), sub.name, sub.container ?? sub.namespace, vscode.Uri.parse(sub.uri), full, sel));
+        }
+        return out;
+      },
+    }),
+
+    // 16. Call Hierarchy
+    vscode.languages.registerCallHierarchyProvider(SELECTOR, {
+      async prepareCallHierarchy(document, position) {
+        const doc = workspace.doc(document);
+        const res = workspace.service.resolve(doc, document.offsetAt(position));
+        if (!res?.sym) return undefined;
+        const s = res.sym;
+        const targetDoc = s.uri === doc.uri ? doc : await resolveTextForUri(s.uri);
+        const fullRange = targetDoc ? rangeOf(targetDoc, s.span) : new vscode.Range(0, 0, 0, 0);
+        const selRange = targetDoc ? rangeOf(targetDoc, s.nameSpan) : fullRange;
+        return new vscode.CallHierarchyItem(mapSymbolKind(s.kind), s.name, s.container ?? s.namespace, vscode.Uri.parse(s.uri), fullRange, selRange);
+      },
+      async provideCallHierarchyIncomingCalls(item) {
+        const docs = await workspace.candidateDocs(item.name);
+        const targetUri = item.uri.toString();
+        const grouped = new Map<string, { caller: vscode.CallHierarchyItem; ranges: vscode.Range[] }>();
+        for (const d of docs) {
+          for (const tok of d.tokens) {
+            if (tok.kind !== 'ident' || tok.text !== item.name) continue;
+            const ctx = workspace.service.enclosingContext(d, tok.start);
+            if (!ctx.method || !('name' in ctx.method)) continue;
+            if (tok.start === ctx.method.nameSpan.start && d.uri === targetUri) continue;
+            const res = workspace.service.resolve(d, tok.start);
+            if (!res?.sym || res.sym.name !== item.name) continue;
+            if (res.sym.uri !== targetUri && item.detail && res.sym.container && res.sym.container !== item.detail) continue;
+            const callerKey = `${d.uri}:${ctx.method.start}`;
+            let entry = grouped.get(callerKey);
+            if (!entry) {
+              const typeParts = ctx.path.filter((n): n is Extract<typeof n, { kind: 'Type' }> => n.kind === 'Type').map((t) => t.name);
+              const ownerFqn = [ctx.ns, ...typeParts].filter(Boolean).join('.');
+              const caller = new vscode.CallHierarchyItem(
+                ctx.method.kind === 'Constructor' ? vscode.SymbolKind.Constructor : vscode.SymbolKind.Method,
+                ctx.method.name,
+                ownerFqn,
+                vscode.Uri.parse(d.uri),
+                rangeOf(d, ctx.method),
+                rangeOf(d, ctx.method.nameSpan),
+              );
+              entry = { caller, ranges: [] };
+              grouped.set(callerKey, entry);
+            }
+            entry.ranges.push(rangeOf(d, tok));
+          }
+        }
+        return [...grouped.values()].map((g) => new vscode.CallHierarchyIncomingCall(g.caller, g.ranges));
+      },
+      async provideCallHierarchyOutgoingCalls(item) {
+        const doc = await resolveDocForUri(item.uri.toString());
+        if (!doc) return [];
+        const startOff = offsetOf(doc, item.range.start);
+        const endOff = offsetOf(doc, item.range.end);
+        const calls: vscode.CallHierarchyOutgoingCall[] = [];
+        const grouped = new Map<string, { sym: Sym; spans: { start: number; end: number }[] }>();
+        walk(doc.ast, (node) => {
+          if (node.end < startOff || node.start > endOff) return false;
+          if (node.kind === 'Call' && node.start >= startOff && node.end <= endOff) {
+            const targetOff = node.callee.kind === 'Member' ? node.callee.memberSpan.start : node.callee.start;
+            const res = workspace.service.resolve(doc, targetOff);
+            if (res?.sym) {
+              let g = grouped.get(res.sym.fqn);
+              if (!g) {
+                g = { sym: res.sym, spans: [] };
+                grouped.set(res.sym.fqn, g);
+              }
+              g.spans.push(node.callee);
+            }
+          }
+        });
+        const textCache = new Map<string, Text | undefined>();
+        for (const { sym, spans } of grouped.values()) {
+          const targetDoc = sym.uri === doc.uri ? doc : await resolveTextForUri(sym.uri, textCache);
+          const fullRange = targetDoc ? rangeOf(targetDoc, sym.span) : new vscode.Range(0, 0, 0, 0);
+          const selRange = targetDoc ? rangeOf(targetDoc, sym.nameSpan) : fullRange;
+          const targetItem = new vscode.CallHierarchyItem(
+            mapSymbolKind(sym.kind),
+            sym.name,
+            sym.container ?? sym.namespace,
+            vscode.Uri.parse(sym.uri),
+            fullRange,
+            selRange,
+          );
+          calls.push(new vscode.CallHierarchyOutgoingCall(targetItem, spans.map((sp) => rangeOf(doc, sp))));
+        }
+        return calls;
+      },
+    }),
+
+    // 17. CodeLens
+    vscode.languages.registerCodeLensProvider(SELECTOR, {
+      async provideCodeLenses(document) {
+        const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
+        const opts = {
+          references: cfg.get<boolean>('codeLens.references', true),
+          implementations: cfg.get<boolean>('codeLens.implementations', true),
+          overrides: cfg.get<boolean>('codeLens.overrides', true),
+        };
+        const doc = workspace.doc(document);
+        const out: vscode.CodeLens[] = [];
+
+        // Entry-point `Run | Debug` CodeLens above `static Main(...)` or top-level `Program.cs` statements
+        if (vscode.workspace.isTrusted) {
+          const ep = entryPointSpan(doc);
+          if (ep) {
+            const epRange = rangeOf(doc, ep);
+            const nearest = document.uri.scheme === 'file' ? workspace.projectFor(document.uri) : undefined;
+            if (nearest && isRunnableProject(nearest.proj)) {
+              const arg = { dir: nearest.dir, proj: nearest.proj };
+              out.push(
+                new vscode.CodeLens(epRange, { title: '$(play) Run', command: 'opencsharp.runProject', arguments: [arg] }),
+                new vscode.CodeLens(epRange, { title: '$(debug-alt) Debug', command: 'opencsharp.debugProject', arguments: [arg] }),
+              );
+            } else {
+              out.push(
+                new vscode.CodeLens(epRange, { title: '$(play) Run', command: 'opencsharp.runFile' }),
+                new vscode.CodeLens(epRange, { title: '$(debug-alt) Debug', command: 'opencsharp.debugProject', arguments: [{ file: document.uri.toString() }] }),
+              );
+            }
+          }
+        }
+
+        if (!opts.references && !opts.implementations && !opts.overrides) return out;
+        const openDocs = workspace.openDocs();
+        const lenses = workspace.service.codeLenses(doc, opts, () => openDocs);
+        const textCache = new Map<string, Text | undefined>();
+        for (const d of openDocs) textCache.set(d.uri, d);
+        for (const l of lenses) {
+          const r = rangeOf(doc, l.span);
+          if (l.kind === 'override' && l.target) {
+            const targetDoc = await resolveTextForUri(l.target.uri, textCache);
+            const targetLoc = toLocation(targetDoc, l.target.uri, l.target.span);
+            out.push(new vscode.CodeLens(r, {
+              title: l.title,
+              command: 'vscode.open',
+              arguments: [targetLoc.uri, { selection: targetLoc.range }],
+            }));
+          } else {
+            const locs = l.locations ? await toLocations(l.locations, textCache) : [];
+            out.push(new vscode.CodeLens(r, {
+              title: l.title,
+              command: 'editor.action.showReferences',
+              arguments: [document.uri, r.start, locs],
+            }));
+          }
+        }
+        return out;
+      },
+    }),
+
+    // 18. Folding Ranges
+    vscode.languages.registerFoldingRangeProvider(SELECTOR, {
+      provideFoldingRanges(document) {
+        const doc = workspace.doc(document);
+        return foldingRanges(doc).map((f) => new vscode.FoldingRange(
+          f.startLine,
+          f.endLine,
+          f.kind === 'comment' ? vscode.FoldingRangeKind.Comment : f.kind === 'imports' ? vscode.FoldingRangeKind.Imports : f.kind === 'region' ? vscode.FoldingRangeKind.Region : undefined,
+        ));
+      },
+    }),
+
+    // 19. Selection Ranges (Smart Select)
+    vscode.languages.registerSelectionRangeProvider(SELECTOR, {
+      provideSelectionRanges(document, positions) {
+        const doc = workspace.doc(document);
+        return positions.map((pos) => {
+          const spans = selectionRanges(doc, document.offsetAt(pos));
+          let cur: vscode.SelectionRange | undefined;
+          for (let i = spans.length - 1; i >= 0; i--) {
+            cur = new vscode.SelectionRange(rangeOf(doc, spans[i]), cur);
+          }
+          return cur ?? new vscode.SelectionRange(new vscode.Range(pos, pos));
+        });
+      },
+    }),
+
+    // 20. Document Links (`<see cref="Type"/>` and `<see cref="Type.Member"/>` jumping directly to symbol line)
+    vscode.languages.registerDocumentLinkProvider(SELECTOR, {
+      async provideDocumentLinks(document) {
+        const doc = workspace.doc(document);
+        const out: vscode.DocumentLink[] = [];
+        const textCache = new Map<string, Text | undefined>();
+        for (const l of documentLinks(doc)) {
+          let sym = workspace.index.resolveType(l.targetName, doc.info, doc.info.namespaces[0]);
+          if (!sym && l.targetName.includes('.')) {
+            const dot = l.targetName.lastIndexOf('.');
+            const owner = workspace.index.resolveType(l.targetName.slice(0, dot), doc.info, doc.info.namespaces[0]);
+            const memberName = l.targetName.slice(dot + 1);
+            if (owner) sym = workspace.index.membersNamed(owner, memberName, false)[0];
+          }
+          if (sym) {
+            const targetDoc = sym.uri === doc.uri ? doc : await resolveTextForUri(sym.uri, textCache);
+            const targetLine = targetDoc ? rangeOf(targetDoc, sym.nameSpan).start.line + 1 : 1;
+            const targetUri = vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` });
+            out.push(new vscode.DocumentLink(rangeOf(doc, l.span), targetUri));
+          }
+        }
+        return out;
+      },
+    }),
+
+    // 21. Code Actions
+    vscode.languages.registerCodeActionsProvider(SELECTOR, {
+      provideCodeActions(document, range, context) {
+        const doc = workspace.doc(document);
+        const codes = context.diagnostics
+          .map((d) => (typeof d.code === 'object' && d.code !== null ? String(d.code.value) : String(d.code ?? '')))
+          .filter(Boolean);
+        if (context.only?.contains(vscode.CodeActionKind.SourceOrganizeImports)) {
+          codes.push('source.organizeImports');
+        }
+        const acts = codeActions(doc, { start: document.offsetAt(range.start), end: document.offsetAt(range.end) }, workspace.service, codes);
+        return acts.map((a) => {
+          const kind = a.kind === 'quickfix'
+            ? vscode.CodeActionKind.QuickFix
+            : a.kind === 'source.organizeImports'
+              ? vscode.CodeActionKind.SourceOrganizeImports
+              : vscode.CodeActionKind.Refactor;
+          const ca = new vscode.CodeAction(a.title, kind);
+          ca.isPreferred = a.isPreferred;
+          const edit = new vscode.WorkspaceEdit();
+          for (const e of a.edits) {
+            edit.replace(document.uri, rangeOf(doc, e.span), e.newText);
+          }
+          if (a.createFile && document.uri.scheme === 'file') {
+            const targetPath = join(dirname(document.uri.fsPath), a.createFile.fileName);
+            if (existsSync(targetPath)) return undefined;
+            const targetUri = vscode.Uri.file(targetPath);
+            edit.createFile(targetUri, { ignoreIfExists: false, overwrite: false });
+            edit.insert(targetUri, new vscode.Position(0, 0), a.createFile.content);
+          }
+          ca.edit = edit;
+          return ca;
+        }).filter((a): a is vscode.CodeAction => a !== undefined);
+      },
+    }),
+
+    // 22. Rename
+    vscode.languages.registerRenameProvider(SELECTOR, {
+      prepareRename(document, position) {
+        const doc = workspace.doc(document);
+        const res = workspace.service.resolve(doc, document.offsetAt(position));
+        if (!res || (res.sym && workspace.index.files.get(res.sym.uri)?.isStub)) {
+          throw new Error('Cannot rename this symbol.');
+        }
+        return rangeOf(doc, res.span);
+      },
+      async provideRenameEdits(document, position, newName) {
+        if (!/^@?[A-Za-z_][A-Za-z0-9_]*$/.test(newName) || (!newName.startsWith('@') && KEYWORDS.has(newName))) {
+          throw new Error(`'${newName}' is not a valid C# identifier.`);
+        }
+        const doc = workspace.doc(document);
+        const offset = document.offsetAt(position);
+        const res = workspace.service.resolve(doc, offset);
+        const name = res?.sym?.name ?? res?.local?.name;
+        if (!name) return undefined;
+        const docs = res?.local ? [doc] : await workspace.candidateDocs(name);
+        const editsMap = workspace.service.rename(doc, offset, newName, () => docs);
+        const wsEdit = new vscode.WorkspaceEdit();
+        for (const [uriStr, list] of editsMap) {
+          const d = uriStr === doc.uri ? doc : docs.find((x) => x.uri === uriStr);
+          if (!d) continue;
+          const uri = vscode.Uri.parse(uriStr);
+          for (const e of list) wsEdit.replace(uri, rangeOf(d, e.span), e.newText);
+        }
+        return wsEdit;
+      },
+    }),
+
+    // 23-25. Formatting (Document, Range, On-Type)
+    vscode.languages.registerDocumentFormattingEditProvider(SELECTOR, {
+      async provideDocumentFormattingEdits(document, options) {
+        const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
+        if (cfg.get<string>('format.engine', 'opencsharp') === 'dotnetFormat') {
+          return tools.formatDocument(document);
+        }
+        const doc = workspace.doc(document);
+        const formatted = formatCSharp(doc.src, {
+          tabSize: options.tabSize,
+          insertSpaces: options.insertSpaces,
+          braces: cfg.get<'allman' | 'kr' | 'keep'>('format.braces', 'allman'),
+        }, workspace.activeDefines(document.uri), doc);
+        if (!formatted) return [];
+        const full = new vscode.Range(document.positionAt(0), document.positionAt(doc.src.length));
+        return [vscode.TextEdit.replace(full, formatted)];
+      },
+    }),
+    vscode.languages.registerDocumentRangeFormattingEditProvider(SELECTOR, {
+      provideDocumentRangeFormattingEdits(document, range, options) {
+        const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
+        const doc = workspace.doc(document);
+        const res = formatCSharpRange(doc.src, range.start.line, range.end.line, {
+          tabSize: options.tabSize,
+          insertSpaces: options.insertSpaces,
+          braces: cfg.get<'allman' | 'kr' | 'keep'>('format.braces', 'allman'),
+        }, workspace.activeDefines(document.uri), doc);
+        if (!res) return [];
+        const editRange = new vscode.Range(
+          res.startLine,
+          0,
+          res.endLine,
+          document.lineAt(res.endLine).text.length,
+        );
+        return [vscode.TextEdit.replace(editRange, res.newText)];
+      },
+    }),
+    vscode.languages.registerOnTypeFormattingEditProvider(SELECTOR, {
+      provideOnTypeFormattingEdits(document, position, ch, options) {
+        const doc = workspace.doc(document);
+        // Keep interactive `;`/`}` keystrokes well under budget on giant generated files
+        if (doc.src.length > 250_000) return [];
+        const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
+        const startLine = ch === '}' ? Math.max(0, position.line - 20) : position.line;
+        const res = formatCSharpRange(doc.src, startLine, position.line, {
+          tabSize: options.tabSize,
+          insertSpaces: options.insertSpaces,
+          braces: cfg.get<'allman' | 'kr' | 'keep'>('format.braces', 'allman'),
+        }, workspace.activeDefines(document.uri), doc);
+        if (!res) return [];
+        const editRange = new vscode.Range(
+          res.startLine,
+          0,
+          res.endLine,
+          document.lineAt(res.endLine).text.length,
+        );
+        return [vscode.TextEdit.replace(editRange, res.newText)];
+      },
+    }, ';', '}'),
+
+    // Commands: Copy Qualified Name, Organize Usings, Go to Test, Show Dependencies/Dependants, Format Files
+    vscode.commands.registerCommand('opencsharp.copyQualifiedName', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== 'csharp') return;
+      const doc = workspace.doc(ed.document);
+      const qn = workspace.service.qualifiedName(doc, ed.document.offsetAt(ed.selection.active));
+      if (qn) {
+        await vscode.env.clipboard.writeText(qn);
+        void vscode.window.setStatusBarMessage(vscode.l10n.t('Copied {0}', qn), 2500);
+      }
+    }),
+
+    vscode.commands.registerCommand('opencsharp.organizeUsings', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== 'csharp') return;
+      const doc = workspace.doc(ed.document);
+      const edits = organizeUsings(doc, unusedUsingTargets(doc, workspace.service));
+      if (edits.length === 0) return;
+      const wsEdit = new vscode.WorkspaceEdit();
+      for (const e of edits) wsEdit.replace(ed.document.uri, rangeOf(doc, e.span), e.newText);
+      await vscode.workspace.applyEdit(wsEdit);
+    }),
+
+    vscode.commands.registerCommand('opencsharp.goToTest', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== 'csharp') return;
+      const base = basename(ed.document.uri.fsPath, '.cs');
+      const isTest = base.endsWith('Tests') || base.endsWith('Test');
+      const targetNames = isTest
+        ? [base.replace(/Tests?$/, '') + '.cs']
+        : [`${base}Tests.cs`, `${base}Test.cs`];
+      for (const name of targetNames) {
+        const found = await vscode.workspace.findFiles(`**/${name}`, '{**/bin/**,**/obj/**}');
+        if (found.length > 0) {
+          const td = await vscode.workspace.openTextDocument(found[0]);
+          await vscode.window.showTextDocument(td);
+          return;
+        }
+      }
+      if (!isTest) {
+        const safeBase = base.replace(/[^A-Za-z0-9_]/g, '');
+        const classBase = /^[A-Za-z_]/.test(safeBase) ? safeBase : `_${safeBase || 'Generated'}`;
+        const choice = await vscode.window.showInformationMessage(
+          vscode.l10n.t('No test file found for {0}. Create {0}Tests.cs?', classBase),
+          vscode.l10n.t('Create'),
+        );
+        if (choice === vscode.l10n.t('Create')) {
+          const testPath = join(dirname(ed.document.uri.fsPath), `${classBase}Tests.cs`);
+          const testUri = vscode.Uri.file(testPath);
+          if (!existsSync(testPath)) {
+            const allPkgs = [...workspace.index.projects.values()].flatMap((p) => p.packages.map((pkg) => pkg.name.toLowerCase()));
+            const isNunit = allPkgs.some((n) => n === 'nunit' || n.startsWith('nunit.'));
+            const isMstest = !isNunit && allPkgs.some((n) => n.startsWith('mstest.'));
+            const nearest = workspace.projectFor(ed.document.uri);
+            const wsFolder = vscode.workspace.getWorkspaceFolder(ed.document.uri);
+            const rootNs = nearest?.proj.rootNamespace ?? nearest?.proj.name ?? wsFolder?.name;
+            const baseDir = nearest?.dir ?? wsFolder?.uri.fsPath;
+            const ns = rootNs && baseDir ? namespaceForPath(rootNs, relative(baseDir, dirname(ed.document.uri.fsPath))) : '';
+            const nsHeader = ns ? `namespace ${ns};\n\n` : '';
+            const stub = isNunit
+              ? `using NUnit.Framework;\n\n${nsHeader}public class ${classBase}Tests\n{\n    [Test]\n    public void ${classBase}_Works()\n    {\n    }\n}\n`
+              : isMstest
+                ? `using Microsoft.VisualStudio.TestTools.UnitTesting;\n\n${nsHeader}[TestClass]\npublic class ${classBase}Tests\n{\n    [TestMethod]\n    public void ${classBase}_Works()\n    {\n    }\n}\n`
+                : `using Xunit;\n\n${nsHeader}public class ${classBase}Tests\n{\n    [Fact]\n    public void ${classBase}_Works()\n    {\n    }\n}\n`;
+            await vscode.workspace.fs.writeFile(testUri, Buffer.from(stub, 'utf8'));
+          }
+          const td = await vscode.workspace.openTextDocument(testUri);
+          await vscode.window.showTextDocument(td);
+        }
+      }
+    }),
+
+    vscode.commands.registerCommand('opencsharp.showDependencies', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== 'csharp') return;
+      const doc = workspace.doc(ed.document);
+      const items = doc.info.usings.map((u) => {
+        const nsSyms = workspace.index.inNamespace(u.target).filter((s) => !workspace.index.files.get(s.uri)?.isStub);
+        return {
+          label: u.target,
+          description: nsSyms.length > 0 ? `${nsSyms.length} workspace ${nsSyms.length === 1 ? 'type' : 'types'}` : undefined,
+          syms: nsSyms,
+        };
+      });
+      if (items.length === 0) {
+        void vscode.window.showInformationMessage(vscode.l10n.t('No dependencies found in this file.'));
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(items, { placeHolder: vscode.l10n.t('Dependencies of {0}', basename(ed.document.uri.fsPath)) });
+      if (!picked || picked.syms.length === 0) return;
+      let target = picked.syms[0];
+      if (picked.syms.length > 1) {
+        const chosen = await vscode.window.showQuickPick(
+          picked.syms.map((s) => ({ label: s.name, description: vscode.workspace.asRelativePath(vscode.Uri.parse(s.uri)), sym: s })),
+          { placeHolder: picked.label },
+        );
+        if (!chosen) return;
+        target = chosen.sym;
+      }
+      const td = await vscode.workspace.openTextDocument(vscode.Uri.parse(target.uri));
+      await vscode.window.showTextDocument(td, { selection: rangeOf(workspace.doc(td), target.nameSpan) });
+    }),
+
+    vscode.commands.registerCommand('opencsharp.showDependants', async () => {
+      const ed = vscode.window.activeTextEditor;
+      if (!ed || ed.document.languageId !== 'csharp') return;
+      const doc = workspace.doc(ed.document);
+      const activeOff = ed.document.offsetAt(ed.selection.active);
+      const atCursor = workspace.service.resolve(doc, activeOff)?.sym;
+      const sym = atCursor ?? doc.info.symbols[0];
+      if (!sym) return;
+      const docs = await workspace.candidateDocs(sym.name);
+      const probeOff = atCursor ? activeOff : sym.nameSpan.start;
+      const hits = workspace.service.references(doc, probeOff, () => docs, false).filter((h) => h.uri !== doc.uri);
+      const byUri = new Map<string, { uri: vscode.Uri; doc?: Doc; firstSpan: { start: number; end: number }; count: number }>();
+      for (const h of hits) {
+        const cur = byUri.get(h.uri);
+        if (cur) {
+          cur.count++;
+        } else {
+          byUri.set(h.uri, { uri: vscode.Uri.parse(h.uri), doc: docs.find((d) => d.uri === h.uri), firstSpan: h.span, count: 1 });
+        }
+      }
+      if (byUri.size === 0) {
+        void vscode.window.showInformationMessage(vscode.l10n.t('No dependants found for {0}.', sym.name));
+        return;
+      }
+      const picks = [...byUri.values()].map((e) => {
+        const line = e.doc ? rangeOf(e.doc, e.firstSpan).start.line + 1 : 1;
+        return {
+          label: vscode.workspace.asRelativePath(e.uri),
+          description: `L${line} (${e.count} ${e.count === 1 ? 'ref' : 'refs'})`,
+          entry: e,
+        };
+      });
+      const picked = await vscode.window.showQuickPick(picks, { placeHolder: vscode.l10n.t('Files referencing {0}', sym.name) });
+      if (picked) {
+        const td = await vscode.workspace.openTextDocument(picked.entry.uri);
+        const sel = picked.entry.doc ? rangeOf(picked.entry.doc, picked.entry.firstSpan) : undefined;
+        await vscode.window.showTextDocument(td, sel ? { selection: sel } : undefined);
+      }
+    }),
+
+    vscode.commands.registerCommand('opencsharp.formatFiles', async (targetUri?: vscode.Uri) => {
+      const pattern = targetUri
+        ? new vscode.RelativePattern(targetUri, '**/*.cs')
+        : '**/*.cs';
+      const files = await vscode.workspace.findFiles(pattern, '{**/bin/**,**/obj/**}');
+      const wsEdit = new vscode.WorkspaceEdit();
+      let changed = 0;
+      for (const uri of files) {
+        let src: string;
+        const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+        if (openTd) {
+          src = openTd.getText();
+        } else {
+          try {
+            src = uri.scheme === 'file'
+              ? decodeSource(await readFile(uri.fsPath))
+              : decodeSource(await vscode.workspace.fs.readFile(uri));
+          } catch {
+            continue;
+          }
+        }
+        const cfg = vscode.workspace.getConfiguration('opencsharp', uri);
+        const editorCfg = vscode.workspace.getConfiguration('editor', uri);
+        const formatted = formatCSharp(src, {
+          tabSize: editorCfg.get<number>('tabSize', 4),
+          insertSpaces: editorCfg.get<boolean>('insertSpaces', true),
+          braces: cfg.get<'allman' | 'kr' | 'keep'>('format.braces', 'allman'),
+        }, workspace.activeDefines(uri));
+        if (formatted) {
+          const endRange = rangeOf({ src }, { start: 0, end: src.length });
+          wsEdit.replace(uri, endRange, formatted);
+          changed++;
+        }
+      }
+      if (changed > 0) {
+        await vscode.workspace.applyEdit(wsEdit);
+        void vscode.window.showInformationMessage(vscode.l10n.t('Formatted {0} C# files.', changed));
+      } else {
+        void vscode.window.setStatusBarMessage(vscode.l10n.t('All C# files are already formatted.'), 2500);
+      }
+    }),
+  ];
+
+  refreshOpenDiagnostics();
+  return disposables;
+}

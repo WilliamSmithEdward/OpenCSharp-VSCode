@@ -1,0 +1,928 @@
+{
+  "name": "opencsharp",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "WilliamSmithE",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WilliamSmithEdward/OpenCSharp-VSCode"
+  },
+  "bugs": {
+    "url": "https://github.com/WilliamSmithEdward/OpenCSharp-VSCode/issues"
+  },
+  "homepage": "https://github.com/WilliamSmithEdward/OpenCSharp-VSCode#readme",
+  "private": true,
+  "icon": "assets/opencsharp.png",
+  "galleryBanner": {
+    "color": "#3A1C6E",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Debuggers",
+    "Testing"
+  ],
+  "keywords": [
+    "csharp",
+    "c#",
+    "dotnet",
+    ".net",
+    "intellisense",
+    "refactor",
+    "xunit",
+    "nunit",
+    "mstest",
+    "aspnet",
+    "debugger",
+    "profiler"
+  ],
+  "main": "./out/extension.js",
+  "l10n": "./l10n",
+  "activationEvents": [
+    "onLanguage:csharp",
+    "workspaceContains:**/*.csproj",
+    "workspaceContains:**/*.sln",
+    "workspaceContains:**/*.slnx",
+    "onDebugResolve:opencsharp"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Language features work in an untrusted workspace. Running, building, debugging, profiling and testing .NET projects are turned off there.",
+      "restrictedConfigurations": [
+        "opencsharp.dotnet.executable",
+        "opencsharp.test.command",
+        "opencsharp.format.command",
+        "opencsharp.build.command",
+        "opencsharp.debugger.executable"
+      ]
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "opencsharp",
+          "title": "%viewsContainers.activitybar.opencsharp.title%",
+          "icon": "assets/opencsharp-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "opencsharp": [
+        {
+          "id": "opencsharp.solution",
+          "name": "%views.opencsharp.solution.name%",
+          "icon": "assets/opencsharp-activity.svg"
+        },
+        {
+          "id": "opencsharp.launchpad",
+          "name": "%views.opencsharp.launchpad.name%",
+          "icon": "assets/opencsharp-activity.svg"
+        },
+        {
+          "id": "opencsharp.profile",
+          "name": "%views.opencsharp.profile.name%",
+          "icon": "assets/opencsharp-activity.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "opencsharp.solution",
+        "contents": "%viewsWelcome.solution.contents%"
+      },
+      {
+        "view": "opencsharp.profile",
+        "contents": "%viewsWelcome.profile.contents%"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "csharp",
+        "path": "./snippets/csharp.json"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "opencsharp.start",
+        "title": "%walkthroughs.start.title%",
+        "description": "%walkthroughs.start.description%",
+        "steps": [
+          {
+            "id": "sdk",
+            "title": "%walkthroughs.start.steps.sdk.title%",
+            "description": "%walkthroughs.start.steps.sdk.description%",
+            "media": {
+              "markdown": "assets/walkthrough/sdk.md"
+            },
+            "completionEvents": [
+              "onContext:opencsharp.dotnetFound",
+              "onSettingChanged:opencsharp.dotnet.executable"
+            ]
+          },
+          {
+            "id": "debug",
+            "title": "%walkthroughs.start.steps.debug.title%",
+            "description": "%walkthroughs.start.steps.debug.description%",
+            "media": {
+              "markdown": "assets/walkthrough/debug.md"
+            },
+            "completionEvents": [
+              "onCommand:opencsharp.debugProject"
+            ]
+          },
+          {
+            "id": "test",
+            "title": "%walkthroughs.start.steps.test.title%",
+            "description": "%walkthroughs.start.steps.test.description%",
+            "media": {
+              "markdown": "assets/walkthrough/test.md"
+            },
+            "completionEvents": [
+              "onView:workbench.view.testing"
+            ]
+          }
+        ]
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "opencsharp",
+        "required": [
+          "task"
+        ],
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "%taskDefinitions.opencsharp.task.description%"
+          }
+        }
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "csharp"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "opencsharp",
+        "label": "%debuggers.opencsharp.label%",
+        "languages": [
+          "csharp"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "%debuggers.opencsharp.launch.program.description%"
+              },
+              "project": {
+                "type": "string",
+                "description": "%debuggers.opencsharp.launch.project.description%"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "%debuggers.opencsharp.launch.args.description%"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "%debuggers.opencsharp.launch.cwd.description%"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "%debuggers.opencsharp.launch.env.description%"
+              },
+              "stopAtEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "%debuggers.opencsharp.launch.stopAtEntry.description%"
+              },
+              "justMyCode": {
+                "type": "boolean",
+                "default": true,
+                "description": "%debuggers.opencsharp.launch.justMyCode.description%"
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "processId": {
+                "type": "number",
+                "description": "%debuggers.opencsharp.attach.processId.description%"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "opencsharp",
+            "request": "launch",
+            "name": "Debug .NET Project",
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "%debuggers.opencsharp.snippets.launch.label%",
+            "description": "%debuggers.opencsharp.snippets.launch.description%",
+            "body": {
+              "type": "opencsharp",
+              "request": "launch",
+              "name": "Debug .NET Project",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          },
+          {
+            "label": "%debuggers.opencsharp.snippets.attach.label%",
+            "description": "%debuggers.opencsharp.snippets.attach.description%",
+            "body": {
+              "type": "opencsharp",
+              "request": "attach",
+              "name": "Attach to .NET Process",
+              "processId": 0
+            }
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "opencsharp.runFile",
+        "title": "%commands.runFile.title%",
+        "category": "OpenCSharp",
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.selectTargetFramework",
+        "title": "%commands.selectTargetFramework.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.setStartupProject",
+        "title": "%commands.setStartupProject.title%",
+        "category": "OpenCSharp",
+        "icon": "$(star-full)"
+      },
+      {
+        "command": "opencsharp.selectDotnetSdk",
+        "title": "%commands.selectDotnetSdk.title%",
+        "category": "OpenCSharp",
+        "icon": "$(versions)"
+      },
+      {
+        "command": "opencsharp.runProject",
+        "title": "%commands.runProject.title%",
+        "category": "OpenCSharp",
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.buildProject",
+        "title": "%commands.buildProject.title%",
+        "category": "OpenCSharp",
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.debugProject",
+        "title": "%commands.debugProject.title%",
+        "category": "OpenCSharp",
+        "icon": "$(debug-alt)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.restorePackages",
+        "title": "%commands.restorePackages.title%",
+        "category": "OpenCSharp",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.cleanProject",
+        "title": "%commands.cleanProject.title%",
+        "category": "OpenCSharp",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.profileProject",
+        "title": "%commands.profileProject.title%",
+        "category": "OpenCSharp",
+        "icon": "$(dashboard)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.openProfile",
+        "title": "%commands.openProfile.title%",
+        "category": "OpenCSharp",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "opencsharp.profile.sortBySelf",
+        "title": "%commands.profile.sortBySelf.title%",
+        "category": "OpenCSharp",
+        "icon": "$(symbol-function)"
+      },
+      {
+        "command": "opencsharp.profile.sortByInclusive",
+        "title": "%commands.profile.sortByInclusive.title%",
+        "category": "OpenCSharp",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "opencsharp.profile.close",
+        "title": "%commands.profile.close.title%",
+        "category": "OpenCSharp",
+        "icon": "$(close)"
+      },
+      {
+        "command": "opencsharp.newType",
+        "title": "%commands.newType.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.newProject",
+        "title": "%commands.newProject.title%",
+        "category": "OpenCSharp",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.addPackage",
+        "title": "%commands.addPackage.title%",
+        "category": "OpenCSharp",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.removePackage",
+        "title": "%commands.removePackage.title%",
+        "category": "OpenCSharp",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.openNugetOrg",
+        "title": "%commands.openNugetOrg.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.openCsproj",
+        "title": "%commands.openCsproj.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.goToTest",
+        "title": "%commands.goToTest.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.copyQualifiedName",
+        "title": "%commands.copyQualifiedName.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.showDependencies",
+        "title": "%commands.showDependencies.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.showDependants",
+        "title": "%commands.showDependants.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.analyseWorkspace",
+        "title": "%commands.analyseWorkspace.title%",
+        "category": "OpenCSharp",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "opencsharp.organizeUsings",
+        "title": "%commands.organizeUsings.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.formatFiles",
+        "title": "%commands.formatFiles.title%",
+        "category": "OpenCSharp"
+      },
+      {
+        "command": "opencsharp.reindex",
+        "title": "%commands.reindex.title%",
+        "category": "OpenCSharp",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "opencsharp.openSettings",
+        "title": "%commands.openSettings.title%",
+        "category": "OpenCSharp",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "opencsharp.showLog",
+        "title": "%commands.showLog.title%",
+        "category": "OpenCSharp"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "opencsharp.runProject",
+          "when": "resourceLangId == csharp && isWorkspaceTrusted",
+          "group": "z_opencsharp@0"
+        },
+        {
+          "command": "opencsharp.debugProject",
+          "when": "resourceLangId == csharp && isWorkspaceTrusted",
+          "group": "z_opencsharp@1"
+        },
+        {
+          "command": "opencsharp.runFile",
+          "when": "editorLangId == csharp && isWorkspaceTrusted",
+          "group": "z_opencsharp@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "opencsharp.copyQualifiedName",
+          "when": "editorLangId == csharp",
+          "group": "9_cutcopypaste@9"
+        },
+        {
+          "command": "opencsharp.organizeUsings",
+          "when": "editorLangId == csharp && !editorReadonly",
+          "group": "1_modification@90"
+        },
+        {
+          "command": "opencsharp.showDependencies",
+          "when": "editorLangId == csharp",
+          "group": "navigation@90"
+        },
+        {
+          "command": "opencsharp.showDependants",
+          "when": "editorLangId == csharp",
+          "group": "navigation@91"
+        },
+        {
+          "command": "opencsharp.goToTest",
+          "when": "editorLangId == csharp && resourceScheme == file",
+          "group": "navigation@92"
+        },
+        {
+          "command": "opencsharp.runFile",
+          "when": "editorLangId == csharp && isWorkspaceTrusted",
+          "group": "z_opencsharp@0"
+        },
+        {
+          "command": "opencsharp.runProject",
+          "when": "editorLangId == csharp && isWorkspaceTrusted",
+          "group": "z_opencsharp@1"
+        },
+        {
+          "command": "opencsharp.debugProject",
+          "when": "editorLangId == csharp && isWorkspaceTrusted",
+          "group": "z_opencsharp@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "opencsharp.organizeUsings",
+          "when": "editorLangId == csharp"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "opencsharp.newType",
+          "when": "explorerResourceIsFolder",
+          "group": "navigation@9"
+        },
+        {
+          "command": "opencsharp.formatFiles",
+          "when": "explorerResourceIsFolder || resourceLangId == csharp",
+          "group": "z_opencsharp@9"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "opencsharp.buildProject",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project && isWorkspaceTrusted",
+          "group": "inline@1"
+        },
+        {
+          "command": "opencsharp.runProject",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project && isWorkspaceTrusted",
+          "group": "inline@2"
+        },
+        {
+          "command": "opencsharp.debugProject",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project && isWorkspaceTrusted",
+          "group": "1_dotnet@0"
+        },
+        {
+          "command": "opencsharp.setStartupProject",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project",
+          "group": "1_dotnet@0b"
+        },
+        {
+          "command": "opencsharp.addPackage",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project && isWorkspaceTrusted",
+          "group": "1_dotnet@1"
+        },
+        {
+          "command": "opencsharp.restorePackages",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project && isWorkspaceTrusted",
+          "group": "1_dotnet@2"
+        },
+        {
+          "command": "opencsharp.cleanProject",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project && isWorkspaceTrusted",
+          "group": "1_dotnet@3"
+        },
+        {
+          "command": "opencsharp.newType",
+          "when": "view == opencsharp.solution && (viewItem == opencsharp.project || viewItem == opencsharp.folder)",
+          "group": "navigation@1"
+        },
+        {
+          "command": "opencsharp.openCsproj",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.project",
+          "group": "navigation@2"
+        },
+        {
+          "command": "opencsharp.removePackage",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.pkg && isWorkspaceTrusted",
+          "group": "1_dotnet@1"
+        },
+        {
+          "command": "opencsharp.openNugetOrg",
+          "when": "view == opencsharp.solution && viewItem == opencsharp.pkg",
+          "group": "navigation@1"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "opencsharp.openSettings",
+          "when": "view == opencsharp.launchpad",
+          "group": "navigation@1"
+        },
+        {
+          "command": "opencsharp.reindex",
+          "when": "view == opencsharp.launchpad",
+          "group": "navigation@2"
+        },
+        {
+          "command": "opencsharp.profile.sortBySelf",
+          "when": "view == opencsharp.profile && opencsharp.profileOpen && opencsharp.profileOrder == inclusive",
+          "group": "navigation@1"
+        },
+        {
+          "command": "opencsharp.profile.sortByInclusive",
+          "when": "view == opencsharp.profile && opencsharp.profileOpen && opencsharp.profileOrder == self",
+          "group": "navigation@1"
+        },
+        {
+          "command": "opencsharp.openProfile",
+          "when": "view == opencsharp.profile",
+          "group": "navigation@2"
+        },
+        {
+          "command": "opencsharp.profile.close",
+          "when": "view == opencsharp.profile && opencsharp.profileOpen",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "colors": [
+      {
+        "id": "opencsharp.todoForeground",
+        "description": "%colors.todoForeground.description%",
+        "defaults": {
+          "dark": "#FFB86C",
+          "light": "#B35900",
+          "highContrast": "#FFD700",
+          "highContrastLight": "#7A3D00"
+        }
+      }
+    ],
+    "configuration": [
+      {
+        "title": "%configuration.Runtime.title%",
+        "properties": {
+          "opencsharp.dotnet.executable": {
+            "type": "string",
+            "order": 0,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Runtime.dotnet.executable.description%"
+          },
+          "opencsharp.csharp.langVersion": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "default": "",
+            "description": "%configuration.Runtime.csharp.langVersion.description%"
+          },
+          "opencsharp.debugger.executable": {
+            "type": "string",
+            "order": 2,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Runtime.debugger.executable.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Index.title%",
+        "properties": {
+          "opencsharp.index.exclude": {
+            "type": "array",
+            "order": 0,
+            "scope": "resource",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "**/bin/**",
+              "**/obj/**",
+              "**/.git/**",
+              "**/node_modules/**",
+              "**/.vs/**",
+              "**/TestResults/**"
+            ],
+            "description": "%configuration.Index.index.exclude.description%"
+          },
+          "opencsharp.index.maxFileSize": {
+            "type": "integer",
+            "order": 1,
+            "scope": "resource",
+            "default": 1000000,
+            "minimum": 1000,
+            "description": "%configuration.Index.index.maxFileSize.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Problems.title%",
+        "properties": {
+          "opencsharp.diagnostics.enable": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Problems.diagnostics.enable.description%"
+          },
+          "opencsharp.diagnostics.scope": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "enum": [
+              "open",
+              "workspace"
+            ],
+            "default": "open",
+            "description": "%configuration.Problems.diagnostics.scope.description%"
+          },
+          "opencsharp.diagnostics.problems": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Problems.diagnostics.problems.description%"
+          },
+          "opencsharp.diagnostics.exclude": {
+            "type": "array",
+            "order": 3,
+            "scope": "resource",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "**/bin/**",
+              "**/obj/**",
+              "**/*.Designer.cs",
+              "**/*.g.cs",
+              "**/*.g.i.cs"
+            ],
+            "description": "%configuration.Problems.diagnostics.exclude.description%"
+          },
+          "opencsharp.diagnostics.severity": {
+            "type": "object",
+            "order": 4,
+            "scope": "resource",
+            "default": {},
+            "description": "%configuration.Problems.diagnostics.severity.description%"
+          },
+          "opencsharp.build.run": {
+            "type": "string",
+            "order": 5,
+            "scope": "resource",
+            "enum": [
+              "onSave",
+              "never"
+            ],
+            "default": "never",
+            "description": "%configuration.Problems.build.run.description%"
+          },
+          "opencsharp.build.command": {
+            "type": "string",
+            "order": 6,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Problems.build.command.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Formatting.title%",
+        "properties": {
+          "opencsharp.format.engine": {
+            "type": "string",
+            "order": 0,
+            "scope": "resource",
+            "enum": [
+              "opencsharp",
+              "dotnetFormat"
+            ],
+            "default": "opencsharp",
+            "description": "%configuration.Formatting.format.engine.description%"
+          },
+          "opencsharp.format.braces": {
+            "type": "string",
+            "order": 1,
+            "scope": "resource",
+            "enum": [
+              "allman",
+              "kr",
+              "keep"
+            ],
+            "default": "allman",
+            "description": "%configuration.Formatting.format.braces.description%"
+          },
+          "opencsharp.format.command": {
+            "type": "string",
+            "order": 2,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Formatting.format.command.description%"
+          },
+          "opencsharp.paste.addUsings": {
+            "type": "boolean",
+            "order": 3,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.Formatting.paste.addUsings.description%"
+          },
+          "opencsharp.files.updateNamespaces": {
+            "type": "string",
+            "order": 4,
+            "scope": "resource",
+            "enum": [
+              "prompt",
+              "always",
+              "never"
+            ],
+            "default": "prompt",
+            "description": "%configuration.Formatting.files.updateNamespaces.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.CodeLensandInlayHints.title%",
+        "properties": {
+          "opencsharp.codeLens.references": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.references.description%"
+          },
+          "opencsharp.codeLens.implementations": {
+            "type": "boolean",
+            "order": 1,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.implementations.description%"
+          },
+          "opencsharp.codeLens.overrides": {
+            "type": "boolean",
+            "order": 2,
+            "scope": "resource",
+            "default": true,
+            "description": "%configuration.CodeLensandInlayHints.codeLens.overrides.description%"
+          },
+          "opencsharp.inlayHints.parameterNames": {
+            "type": "string",
+            "order": 3,
+            "scope": "resource",
+            "enum": [
+              "none",
+              "literals",
+              "all"
+            ],
+            "default": "literals",
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.parameterNames.description%"
+          },
+          "opencsharp.inlayHints.varTypes": {
+            "type": "boolean",
+            "order": 4,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.varTypes.description%"
+          },
+          "opencsharp.inlayHints.returnTypes": {
+            "type": "boolean",
+            "order": 5,
+            "scope": "resource",
+            "default": false,
+            "description": "%configuration.CodeLensandInlayHints.inlayHints.returnTypes.description%"
+          },
+          "opencsharp.todo.keywords": {
+            "type": "array",
+            "order": 6,
+            "scope": "resource",
+            "items": {
+              "type": "string",
+              "pattern": "^\\w+$"
+            },
+            "uniqueItems": true,
+            "default": [
+              "TODO",
+              "FIXME",
+              "HACK",
+              "XXX",
+              "BUG"
+            ],
+            "description": "%configuration.CodeLensandInlayHints.todo.keywords.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.Testing.title%",
+        "properties": {
+          "opencsharp.test.command": {
+            "type": "string",
+            "order": 0,
+            "scope": "machine-overridable",
+            "restricted": true,
+            "default": "",
+            "description": "%configuration.Testing.test.command.description%"
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "package": "npm run check-types && node esbuild.js --production",
+    "vsix": "vsce package",
+    "check-types": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "npm run compile && vscode-test",
+    "check": "npm run compile && node scripts/l10n.js --check && npm test",
+    "l10n": "node scripts/l10n.js"
+  },
+  "overrides": {
+    "@vscode/test-cli": {
+      "mocha": "12.0.3"
+    },
+    "@azure/identity": {
+      "@azure/msal-node": "7.1.1"
+    },
+    "glob": "14.0.6",
+    "minimatch": "11.0.10"
+  },
+  "devDependencies": {
+    "@types/mocha": "10.0.10",
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.95.0",
+    "@vscode/test-cli": "0.0.15",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "fast-check": "4.11.0",
+    "mocha": "12.0.3",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

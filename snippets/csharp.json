@@ -1,0 +1,225 @@
+{
+  "Auto-Property": {
+    "prefix": "prop",
+    "body": "public ${1:int} ${2:MyProperty} { get; set; }$0",
+    "description": "Auto-implemented property"
+  },
+  "Init-Only Property": {
+    "prefix": "propinit",
+    "body": "public ${1:string} ${2:MyProperty} { get; init; }$0",
+    "description": "Init-only property (C# 9+)"
+  },
+  "Required Init Property": {
+    "prefix": "propr",
+    "body": "public required ${1:string} ${2:MyProperty} { get; init; }$0",
+    "description": "Required init-only property (C# 11+)"
+  },
+  "Full Property with Backing Field": {
+    "prefix": "propfull",
+    "body": [
+      "private ${1:int} _${2:myVar};",
+      "public ${1:int} ${3:MyProperty}",
+      "{",
+      "    get => _${2:myVar};",
+      "    set => _${2:myVar} = value;",
+      "}$0"
+    ],
+    "description": "Property with backing field"
+  },
+  "Constructor": {
+    "prefix": "ctor",
+    "body": [
+      "public ${1:${TM_FILENAME_BASE}}($2)",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Constructor matching the file name"
+  },
+  "Console.WriteLine": {
+    "prefix": "cw",
+    "body": "Console.WriteLine($0);",
+    "description": "Write line to standard output"
+  },
+  "Class": {
+    "prefix": "class",
+    "body": [
+      "public class ${1:${TM_FILENAME_BASE}}",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Public class declaration"
+  },
+  "Record": {
+    "prefix": "record",
+    "body": "public sealed record ${1:${TM_FILENAME_BASE}}(${2:string Name});$0",
+    "description": "Positional record declaration"
+  },
+  "Record Struct": {
+    "prefix": "records",
+    "body": "public readonly record struct ${1:${TM_FILENAME_BASE}}(${2:int Value});$0",
+    "description": "Readonly record struct declaration (C# 10+)"
+  },
+  "Interface": {
+    "prefix": "interface",
+    "body": [
+      "public interface ${1:I${TM_FILENAME_BASE}}",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Public interface declaration"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "public readonly struct ${1:${TM_FILENAME_BASE}}",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Readonly struct declaration"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "public enum ${1:${TM_FILENAME_BASE}}",
+      "{",
+      "    ${2:None} = 0,$0",
+      "}"
+    ],
+    "description": "Public enum declaration"
+  },
+  "Foreach Loop": {
+    "prefix": "foreach",
+    "body": [
+      "foreach (var ${1:item} in ${2:collection})",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "foreach iteration loop"
+  },
+  "For Loop": {
+    "prefix": "for",
+    "body": [
+      "for (int ${1:i} = 0; ${1:i} < ${2:length}; ${1:i}++)",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "for loop"
+  },
+  "Reverse For Loop": {
+    "prefix": "forr",
+    "body": [
+      "for (int ${1:i} = ${2:length} - 1; ${1:i} >= 0; ${1:i}--)",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Reverse for loop"
+  },
+  "Try-Catch": {
+    "prefix": "try",
+    "body": [
+      "try",
+      "{",
+      "    $1",
+      "}",
+      "catch (${2:Exception} ${3:ex})",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "try-catch block"
+  },
+  "Try-Finally": {
+    "prefix": "tryf",
+    "body": [
+      "try",
+      "{",
+      "    $1",
+      "}",
+      "finally",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "try-finally block"
+  },
+  "Using Declaration": {
+    "prefix": "using",
+    "body": "using var ${1:resource} = ${2:expression};$0",
+    "description": "Scoped using variable declaration (C# 8+)"
+  },
+  "Lock Statement": {
+    "prefix": "lock",
+    "body": [
+      "lock (${1:_gate})",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "lock critical section"
+  },
+  "Switch Expression": {
+    "prefix": "switche",
+    "body": [
+      "${1:value} switch",
+      "{",
+      "    ${2:pattern} => ${3:result},",
+      "    _ => ${4:default}",
+      "};$0"
+    ],
+    "description": "C# switch expression"
+  },
+  "Region": {
+    "prefix": "region",
+    "body": [
+      "#region ${1:Name}",
+      "$0",
+      "#endregion"
+    ],
+    "description": "Collapsible #region block"
+  },
+  "Async Method": {
+    "prefix": "asyncm",
+    "body": [
+      "public async Task<${1:bool}> ${2:ExecuteAsync}(CancellationToken ${3:cancellationToken} = default)",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Async method returning Task<T> with CancellationToken"
+  },
+  "ArgumentNullException.ThrowIfNull": {
+    "prefix": "argnull",
+    "body": "ArgumentNullException.ThrowIfNull(${1:value});$0",
+    "description": "Guard against null argument (.NET 6+)"
+  },
+  "xUnit Fact Test": {
+    "prefix": "fact",
+    "body": [
+      "[Fact]",
+      "public void ${1:MethodName_Scenario_ExpectedResult}()",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "xUnit [Fact] unit test method"
+  },
+  "xUnit Theory Test": {
+    "prefix": "theory",
+    "body": [
+      "[Theory]",
+      "[InlineData(${1:value})]",
+      "public void ${2:MethodName_Scenario_ExpectedResult}(${3:int} ${4:input})",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "xUnit [Theory] parameterized test method"
+  }
+}

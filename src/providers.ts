@@ -16,7 +16,7 @@ import { namespaceForPath } from './core/move';
 import { documentLinks, foldingRanges, selectionRanges } from './core/ranges';
 import {
   entryPointSpan, openDoc, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
-  type CodeLensEntry, type CompletionEntry, type Doc,
+  type CodeLensEntry, type CompletionEntry, type Doc, type LocalBinding,
 } from './core/service';
 import type { Sym } from './core/symbols';
 import { versionErrors } from './core/versions';
@@ -29,6 +29,10 @@ const LEGEND = new vscode.SemanticTokensLegend(
   [...SEMANTIC_TOKEN_TYPES],
   [...SEMANTIC_TOKEN_MODIFIERS],
 );
+const MAX_TODO_DECORATIONS = 500;
+const MAX_CODELENS = 500;
+const MAX_DOC_LINKS = 500;
+const MAX_HIERARCHY_ITEMS = 500;
 
 function mapCompletionKind(k: CompletionEntry['kind']): vscode.CompletionItemKind {
   switch (k) {
@@ -105,11 +109,18 @@ export function registerTodos(workspace: Workspace): { disposables: vscode.Dispo
     }
     if (!cachedRe) return;
     const doc = workspace.doc(editor.document);
+    if (!doc.src) {
+      shown.set(editor.document.uri.toString(), []);
+      editor.setDecorations(deco, []);
+      return;
+    }
     const ranges: vscode.Range[] = [];
     for (const c of doc.comments) {
+      if (ranges.length >= MAX_TODO_DECORATIONS) break;
       if (c.kind === 'directive') continue;
       cachedRe.lastIndex = 0;
       for (const m of c.text.matchAll(cachedRe)) {
+        if (ranges.length >= MAX_TODO_DECORATIONS) break;
         const s = c.start + (m.index ?? 0);
         ranges.push(rangeOf(doc, { start: s, end: s + m[0].length }));
       }
@@ -215,6 +226,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const computeDiagnosticsForDoc = (uri: vscode.Uri, doc: Doc): void => {
     if (disposed) return;
+    if (!doc.src) {
+      diags.delete(uri);
+      return;
+    }
     const cfg = vscode.workspace.getConfiguration('opencsharp', uri);
     if (!cfg.get<boolean>('diagnostics.enable', true)) {
       diags.delete(uri);
@@ -338,6 +353,20 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     updateStatusBar();
   };
 
+  let declDiagTimer: ReturnType<typeof setTimeout> | undefined;
+  let declSkipUri: string | undefined | null = null;
+  const scheduleDeclRefresh = (changedUri: string): void => {
+    if (disposed) return;
+    declSkipUri = declSkipUri === null || declSkipUri === changedUri ? changedUri : undefined;
+    if (declDiagTimer) clearTimeout(declDiagTimer);
+    declDiagTimer = setTimeout(() => {
+      declDiagTimer = undefined;
+      const skip = declSkipUri ?? undefined;
+      declSkipUri = null;
+      refreshOpenDiagnostics(skip);
+    }, 250);
+  };
+
   const resolveTextForUri = async (uriStr: string, cache?: Map<string, Text | undefined>): Promise<Text | undefined> => {
     if (cache?.has(uriStr)) return cache.get(uriStr);
     const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
@@ -393,9 +422,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   const encodeSemanticTokens = (doc: Doc, range?: vscode.Range): vscode.SemanticTokens => {
+    const builder = new vscode.SemanticTokensBuilder(LEGEND);
+    if (!doc.src) return builder.build();
     const span = range ? { start: offsetOf(doc, range.start), end: offsetOf(doc, range.end) } : undefined;
     const entries = workspace.service.semanticTokens(doc, span);
-    const builder = new vscode.SemanticTokensBuilder(LEGEND);
     for (const e of entries) {
       const r = rangeOf(doc, { start: e.start, end: e.start + e.length });
       if (r.start.line === r.end.line) {
@@ -407,6 +437,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const pendingCodeLenses = new WeakMap<vscode.CodeLens, { entry: CodeLensEntry; docUri: vscode.Uri; range: vscode.Range }>();
   const pendingDocLinks = new WeakMap<vscode.DocumentLink, Sym>();
+  const pendingWorkspaceSymbols = new WeakMap<vscode.SymbolInformation, Sym>();
 
   const disposables: vscode.Disposable[] = [
     new vscode.Disposable(() => {
@@ -415,6 +446,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       for (const t of diagTimers.values()) clearTimeout(t);
       diagTimers.clear();
       if (wsSweepTimer) { clearTimeout(wsSweepTimer); wsSweepTimer = undefined; }
+      if (declDiagTimer) { clearTimeout(declDiagTimer); declDiagTimer = undefined; }
       diagExcludeCache.clear();
     }),
     diags,
@@ -422,7 +454,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     tfmStatusBar,
     vscode.window.onDidChangeActiveTextEditor(() => updateStatusBar()),
     workspace.onDidChange(() => refreshOpenDiagnostics()),
-    workspace.onDidChangeDeclarations((changedUri) => refreshOpenDiagnostics(changedUri)),
+    workspace.onDidChangeDeclarations((changedUri) => scheduleDeclRefresh(changedUri)),
     vscode.workspace.onDidOpenTextDocument((d) => {
       if (d.languageId === 'csharp') computeDiagnostics(d);
     }),
@@ -450,6 +482,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerHoverProvider(SELECTOR, {
       provideHover(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return undefined;
         const h = workspace.service.hover(doc, document.offsetAt(position));
         if (!h) return undefined;
         const md = new vscode.MarkdownString(h.markdown);
@@ -462,6 +495,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerCompletionItemProvider(SELECTOR, {
       provideCompletionItems(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const items = workspace.service.complete(doc, document.offsetAt(position));
         return items.map((c) => {
           const item = new vscode.CompletionItem(c.label, mapCompletionKind(c.kind));
@@ -492,6 +526,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerSignatureHelpProvider(SELECTOR, {
       provideSignatureHelp(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return undefined;
         const res = workspace.service.signatureHelp(doc, document.offsetAt(position));
         if (!res || res.signatures.length === 0) return undefined;
         const help = new vscode.SignatureHelp();
@@ -510,6 +545,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerDefinitionProvider(SELECTOR, {
       provideDefinition(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         return toLocations(workspace.service.definition(doc, document.offsetAt(position)));
       },
     }),
@@ -518,6 +554,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerDeclarationProvider(SELECTOR, {
       provideDeclaration(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         return toLocations(workspace.service.declaration(doc, document.offsetAt(position)));
       },
     }),
@@ -526,6 +563,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerTypeDefinitionProvider(SELECTOR, {
       provideTypeDefinition(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         return toLocations(workspace.service.typeDefinition(doc, document.offsetAt(position)));
       },
     }),
@@ -534,6 +572,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerImplementationProvider(SELECTOR, {
       provideImplementation(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         return toLocations(workspace.service.implementations(doc, document.offsetAt(position)));
       },
     }),
@@ -542,6 +581,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerReferenceProvider(SELECTOR, {
       async provideReferences(document, position, context, token) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const offset = document.offsetAt(position);
         const res = workspace.service.resolve(doc, offset);
         if (!res) return [];
@@ -567,6 +607,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerDocumentHighlightProvider(SELECTOR, {
       provideDocumentHighlights(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         return workspace.service.highlights(doc, document.offsetAt(position)).map((h) =>
           new vscode.DocumentHighlight(rangeOf(doc, h.span), h.write ? vscode.DocumentHighlightKind.Write : vscode.DocumentHighlightKind.Read)
         );
@@ -577,6 +618,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerDocumentSymbolProvider(SELECTOR, {
       provideDocumentSymbols(document) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const symDetail = (s: Sym): string => {
           if (s.kind === 'method' || s.kind === 'constructor') {
             const ps = (s.params ?? []).map((p) => p.type ? `${p.type} ${p.name}` : p.name).join(', ');
@@ -593,18 +635,35 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       },
     }),
 
-    // 11. Workspace Symbols
+    // 11. Workspace Symbols (defers closed-file range resolution until selection to prevent disk-read storms during Ctrl+T typing)
     vscode.languages.registerWorkspaceSymbolProvider({
-      async provideWorkspaceSymbols(query) {
+      provideWorkspaceSymbols(query, token) {
+        if (token.isCancellationRequested) return [];
         workspace.flush();
+        const openMap = new Map<string, Doc>();
+        for (const d of workspace.openDocs()) openMap.set(d.uri, d);
         const syms = workspace.service.workspaceSymbols(query);
-        const cache = new Map<string, Text | undefined>();
         const out: vscode.SymbolInformation[] = [];
         for (const s of syms) {
-          const d = await resolveTextForUri(s.uri, cache);
-          out.push(new vscode.SymbolInformation(s.name, mapSymbolKind(s.kind), s.container ?? s.namespace, toLocation(d, s.uri, s.nameSpan)));
+          if (token.isCancellationRequested) return [];
+          const openDoc = openMap.get(s.uri);
+          const loc = openDoc
+            ? toLocation(openDoc, s.uri, s.nameSpan)
+            : new vscode.Location(vscode.Uri.parse(s.uri), new vscode.Range(0, 0, 0, 0));
+          const info = new vscode.SymbolInformation(s.name, mapSymbolKind(s.kind), s.container ?? s.namespace, loc);
+          if (!openDoc) pendingWorkspaceSymbols.set(info, s);
+          out.push(info);
         }
         return out;
+      },
+      async resolveWorkspaceSymbol(symbol, token) {
+        const sym = pendingWorkspaceSymbols.get(symbol);
+        if (!sym || token.isCancellationRequested) return symbol;
+        const d = await resolveTextForUri(sym.uri);
+        if (d && !token.isCancellationRequested) {
+          symbol.location = toLocation(d, sym.uri, sym.nameSpan);
+        }
+        return symbol;
       },
     }),
 
@@ -625,6 +684,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       provideInlayHints(document, range) {
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const hints = workspace.service.inlayHints(
           doc,
           {
@@ -650,6 +710,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerTypeHierarchyProvider(SELECTOR, {
       async prepareTypeHierarchy(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return undefined;
         const res = workspace.service.resolve(doc, document.offsetAt(position));
         const s = res?.sym;
         if (!s || !['class', 'struct', 'interface', 'enum', 'record', 'delegate'].includes(s.kind)) return undefined;
@@ -658,17 +719,19 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const selRange = targetDoc ? rangeOf(targetDoc, s.nameSpan) : fullRange;
         return new vscode.TypeHierarchyItem(mapSymbolKind(s.kind), s.name, s.container ?? s.namespace, vscode.Uri.parse(s.uri), fullRange, selRange);
       },
-      async provideTypeHierarchySupertypes(item) {
+      async provideTypeHierarchySupertypes(item, token) {
         const sym = workspace.index.byFqnAll(item.detail ? `${item.detail}.${item.name}` : item.name)[0];
-        if (!sym) return [];
+        if (!sym || token.isCancellationRequested) return [];
         const cache = new Map<string, Text | undefined>();
         const out: vscode.TypeHierarchyItem[] = [];
         const seen = new Set<string>([sym.fqn]);
         // Return direct bases only (VS Code expands supertypes recursively)
         const parts = workspace.index.byFqnAll(sym.fqn);
         for (const p of parts.length ? parts : [sym]) {
+          if (token.isCancellationRequested) break;
           const pFile = workspace.index.files.get(p.uri);
           for (const rawBase of p.bases ?? []) {
+            if (token.isCancellationRequested) break;
             const base = workspace.index.resolveType(rawBase, pFile, p.container ?? p.namespace);
             if (!base || seen.has(base.fqn)) continue;
             seen.add(base.fqn);
@@ -680,12 +743,13 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         }
         return out;
       },
-      async provideTypeHierarchySubtypes(item) {
+      async provideTypeHierarchySubtypes(item, token) {
         const sym = workspace.index.byFqnAll(item.detail ? `${item.detail}.${item.name}` : item.name)[0];
-        if (!sym) return [];
+        if (!sym || token.isCancellationRequested) return [];
         const cache = new Map<string, Text | undefined>();
         const out: vscode.TypeHierarchyItem[] = [];
         for (const sub of workspace.index.subtypesOf(sym)) {
+          if (token.isCancellationRequested || out.length >= MAX_HIERARCHY_ITEMS) break;
           const d = await resolveTextForUri(sub.uri, cache);
           const full = d ? rangeOf(d, sub.span) : new vscode.Range(0, 0, 0, 0);
           const sel = d ? rangeOf(d, sub.nameSpan) : full;
@@ -699,6 +763,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerCallHierarchyProvider(SELECTOR, {
       async prepareCallHierarchy(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) return undefined;
         const res = workspace.service.resolve(doc, document.offsetAt(position));
         if (!res?.sym) return undefined;
         const s = res.sym;
@@ -710,48 +775,67 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       async provideCallHierarchyIncomingCalls(item, token) {
         const targetUri = item.uri.toString();
         const grouped = new Map<string, { caller: vscode.CallHierarchyItem; ranges: vscode.Range[] }>();
-        await workspace.visitCandidateDocs(item.name, (d) => {
-          for (const tok of d.tokens) {
-            if (tok.kind !== 'ident' || tok.text !== item.name) continue;
-            const ctx = workspace.service.enclosingContext(d, tok.start);
-            if (!ctx.method || !('name' in ctx.method)) continue;
-            if (tok.start === ctx.method.nameSpan.start && d.uri === targetUri) continue;
-            const res = workspace.service.resolve(d, tok.start);
-            if (!res?.sym || res.sym.name !== item.name) continue;
-            if (res.sym.uri !== targetUri && item.detail && res.sym.container && res.sym.container !== item.detail) continue;
-            const callerKey = `${d.uri}:${ctx.method.start}`;
-            let entry = grouped.get(callerKey);
-            if (!entry) {
-              const typeParts = ctx.path.filter((n): n is Extract<typeof n, { kind: 'Type' }> => n.kind === 'Type').map((t) => t.name);
-              const ownerFqn = [ctx.ns, ...typeParts].filter(Boolean).join('.');
-              const caller = new vscode.CallHierarchyItem(
-                ctx.method.kind === 'Constructor' ? vscode.SymbolKind.Constructor : vscode.SymbolKind.Method,
-                ctx.method.name,
-                ownerFqn,
-                vscode.Uri.parse(d.uri),
-                rangeOf(d, ctx.method),
-                rangeOf(d, ctx.method.nameSpan),
-              );
-              entry = { caller, ranges: [] };
-              grouped.set(callerKey, entry);
+        const linked = new vscode.CancellationTokenSource();
+        const cancelSub = token.onCancellationRequested(() => linked.cancel());
+        try {
+          await workspace.visitCandidateDocs(item.name, (d) => {
+            if (grouped.size >= MAX_HIERARCHY_ITEMS) {
+              linked.cancel();
+              return;
             }
-            entry.ranges.push(rangeOf(d, tok));
-          }
-        }, token);
+            const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
+            for (const tok of d.tokens) {
+              if (linked.token.isCancellationRequested || grouped.size >= MAX_HIERARCHY_ITEMS) {
+                linked.cancel();
+                break;
+              }
+              if (tok.kind !== 'ident' || tok.text !== item.name) continue;
+              const ctx = workspace.service.enclosingContext(d, tok.start);
+              if (!ctx.method || !('name' in ctx.method)) continue;
+              if (tok.start === ctx.method.nameSpan.start && d.uri === targetUri) continue;
+              const res = workspace.service.resolve(d, tok.start, scopeLocalsCache);
+              if (!res?.sym || res.sym.name !== item.name) continue;
+              if (res.sym.uri !== targetUri && item.detail && res.sym.container && res.sym.container !== item.detail) continue;
+              const callerKey = `${d.uri}:${ctx.method.start}`;
+              let entry = grouped.get(callerKey);
+              if (!entry) {
+                const typeParts = ctx.path.filter((n): n is Extract<typeof n, { kind: 'Type' }> => n.kind === 'Type').map((t) => t.name);
+                const ownerFqn = [ctx.ns, ...typeParts].filter(Boolean).join('.');
+                const caller = new vscode.CallHierarchyItem(
+                  ctx.method.kind === 'Constructor' ? vscode.SymbolKind.Constructor : vscode.SymbolKind.Method,
+                  ctx.method.name,
+                  ownerFqn,
+                  vscode.Uri.parse(d.uri),
+                  rangeOf(d, ctx.method),
+                  rangeOf(d, ctx.method.nameSpan),
+                );
+                entry = { caller, ranges: [] };
+                grouped.set(callerKey, entry);
+              }
+              entry.ranges.push(rangeOf(d, tok));
+            }
+          }, linked.token);
+        } finally {
+          cancelSub.dispose();
+          linked.dispose();
+        }
         return [...grouped.values()].map((g) => new vscode.CallHierarchyIncomingCall(g.caller, g.ranges));
       },
-      async provideCallHierarchyOutgoingCalls(item) {
+      async provideCallHierarchyOutgoingCalls(item, token) {
+        if (token.isCancellationRequested) return [];
         const doc = await resolveDocForUri(item.uri.toString());
-        if (!doc) return [];
+        if (!doc || !doc.src || token.isCancellationRequested) return [];
         const startOff = offsetOf(doc, item.range.start);
         const endOff = offsetOf(doc, item.range.end);
         const calls: vscode.CallHierarchyOutgoingCall[] = [];
         const grouped = new Map<string, { sym: Sym; spans: { start: number; end: number }[] }>();
+        const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
         walk(doc.ast, (node) => {
+          if (token.isCancellationRequested || grouped.size >= MAX_HIERARCHY_ITEMS) return false;
           if (node.end < startOff || node.start > endOff) return false;
           if (node.kind === 'Call' && node.start >= startOff && node.end <= endOff) {
             const targetOff = node.callee.kind === 'Member' ? node.callee.memberSpan.start : node.callee.start;
-            const res = workspace.service.resolve(doc, targetOff);
+            const res = workspace.service.resolve(doc, targetOff, scopeLocalsCache);
             if (res?.sym) {
               let g = grouped.get(res.sym.fqn);
               if (!g) {
@@ -764,6 +848,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         });
         const textCache = new Map<string, Text | undefined>();
         for (const { sym, spans } of grouped.values()) {
+          if (token.isCancellationRequested) break;
           const targetDoc = sym.uri === doc.uri ? doc : await resolveTextForUri(sym.uri, textCache);
           const fullRange = targetDoc ? rangeOf(targetDoc, sym.span) : new vscode.Range(0, 0, 0, 0);
           const selRange = targetDoc ? rangeOf(targetDoc, sym.nameSpan) : fullRange;
@@ -791,6 +876,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           overrides: cfg.get<boolean>('codeLens.overrides', true),
         };
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const out: vscode.CodeLens[] = [];
 
         // Entry-point `Run | Debug` CodeLens above `static Main(...)` or top-level `Program.cs` statements
@@ -819,7 +905,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const openMap = new Map<string, Doc>();
         for (const d of openDocs) openMap.set(d.uri, d);
         const lenses = workspace.service.codeLenses(doc, opts, () => openDocs);
+        let emitted = 0;
         for (const l of lenses) {
+          if (emitted >= MAX_CODELENS) break;
+          emitted++;
           const r = rangeOf(doc, l.span);
           if (l.kind === 'override' && l.target) {
             const openTarget = openMap.get(l.target.uri);
@@ -881,6 +970,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerFoldingRangeProvider(SELECTOR, {
       provideFoldingRanges(document) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         return foldingRanges(doc).map((f) => new vscode.FoldingRange(
           f.startLine,
           f.endLine,
@@ -893,6 +983,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerSelectionRangeProvider(SELECTOR, {
       provideSelectionRanges(document, positions) {
         const doc = workspace.doc(document);
+        if (!doc.src) return positions.map((pos) => new vscode.SelectionRange(new vscode.Range(pos, pos)));
         return positions.map((pos) => {
           const spans = selectionRanges(doc, document.offsetAt(pos));
           let cur: vscode.SelectionRange | undefined;
@@ -908,8 +999,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerDocumentLinkProvider(SELECTOR, {
       provideDocumentLinks(document) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const out: vscode.DocumentLink[] = [];
         for (const l of documentLinks(doc)) {
+          if (out.length >= MAX_DOC_LINKS) break;
           let sym = workspace.index.resolveType(l.targetName, doc.info, doc.info.namespaces[0]);
           if (!sym && l.targetName.includes('.')) {
             const dot = l.targetName.lastIndexOf('.');
@@ -950,6 +1043,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerCodeActionsProvider(SELECTOR, {
       provideCodeActions(document, range, context) {
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const codes = context.diagnostics
           .map((d) => (typeof d.code === 'object' && d.code !== null ? String(d.code.value) : String(d.code ?? '')))
           .filter(Boolean);
@@ -986,6 +1080,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     vscode.languages.registerRenameProvider(SELECTOR, {
       prepareRename(document, position) {
         const doc = workspace.doc(document);
+        if (!doc.src) throw new Error('Cannot rename this symbol.');
         const res = workspace.service.resolve(doc, document.offsetAt(position));
         if (!res || (res.sym && workspace.index.files.get(res.sym.uri)?.isStub)) {
           throw new Error('Cannot rename this symbol.');
@@ -997,6 +1092,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           throw new Error(`'${newName}' is not a valid C# identifier.`);
         }
         const doc = workspace.doc(document);
+        if (!doc.src) return undefined;
         const offset = document.offsetAt(position);
         const target = workspace.service.prepareRenameTarget(doc, offset, newName);
         if (!target) return undefined;
@@ -1059,7 +1155,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       provideOnTypeFormattingEdits(document, position, ch, options) {
         const doc = workspace.doc(document);
         // Keep interactive `;`/`}` keystrokes well under budget on giant generated files
-        if (doc.src.length > 250_000) return [];
+        if (!doc.src || doc.src.length > 250_000) return [];
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         const startLine = ch === '}' ? Math.max(0, position.line - 20) : position.line;
         const res = formatCSharpRange(doc.src, startLine, position.line, {
@@ -1109,8 +1205,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       const targetNames = isTest
         ? [base.replace(/Tests?$/, '') + '.cs']
         : [`${base}Tests.cs`, `${base}Test.cs`];
+      const exclude = workspace.excludeGlob() || '{**/bin/**,**/obj/**}';
       for (const name of targetNames) {
-        const found = await vscode.workspace.findFiles(`**/${name}`, '{**/bin/**,**/obj/**}');
+        const found = await vscode.workspace.findFiles(`**/${name}`, exclude);
         if (found.length > 0) {
           const td = await vscode.workspace.openTextDocument(found[0]);
           await vscode.window.showTextDocument(td);

@@ -172,17 +172,29 @@ export function registerTesting(workspace: Workspace): TestingController {
           return;
         }
         const results = parseTrx(buf.toString('utf8'));
+        const byBase = new Map<string, typeof results>();
+        const byTail = new Map<string, typeof results>();
+        for (const r of results) {
+          const norm = r.testName.replace(/\+/g, '.');
+          const paren = norm.indexOf('(');
+          const base = paren >= 0 ? norm.slice(0, paren) : norm;
+          const bList = byBase.get(base);
+          if (bList) bList.push(r);
+          else byBase.set(base, [r]);
+          const dot2 = base.lastIndexOf('.');
+          const dot1 = dot2 > 0 ? base.lastIndexOf('.', dot2 - 1) : -1;
+          if (dot1 >= 0) {
+            const tail = base.slice(dot1 + 1);
+            const tList = byTail.get(tail);
+            if (tList) tList.push(r);
+            else byTail.set(tail, [r]);
+          }
+        }
         for (const t of targets) {
-          let matches = results.filter((r) => {
-            const norm = r.testName.replace(/\+/g, '.');
-            return norm === t.id || norm.startsWith(`${t.id}(`);
-          });
+          let matches = byBase.get(t.id) ?? [];
           if (matches.length === 0) {
             const tail = t.id.split('.').slice(-2).join('.');
-            matches = results.filter((r) => {
-              const norm = r.testName.replace(/\+/g, '.');
-              return norm.endsWith(`.${tail}`) || norm.includes(`.${tail}(`);
-            });
+            matches = byTail.get(tail) ?? [];
           }
           if (matches.length === 0) {
             run.skipped(t);

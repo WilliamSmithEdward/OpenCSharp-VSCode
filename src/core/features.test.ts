@@ -25,6 +25,7 @@ import { buildDotnetTestFilter, discoverTests, parseCobertura, parseTrx } from '
 import { parseMsBuildOutput, splitCommandArgs } from './tools';
 import { versionErrors } from './versions';
 import { mayMention, wordFilter } from './words';
+import { docCommentBefore, parseXmlDoc } from './xmldoc';
 
 describe('C# compile, version, checks, actions, formatting, and tools', () => {
   it('detects compile-time errors (await outside async, duplicate params, abstract in non-abstract)', () => {
@@ -2580,5 +2581,77 @@ public class Outer
     hlIdx.delete('file:///Hl.cs');
     expect(hlIdx.byShortAll('C')).toEqual([]);
     expect(hlIdx.byShortAll('M')).toEqual([]);
+  });
+
+  it('guards against out-of-bounds offset hangs, O(N^2) XML doc/preprocessor/Cobertura scans, and IPC payload explosions', () => {
+    // 1. Out-of-bounds offset on empty skipped oversized doc never hits RegExp.test(undefined) loops
+    const emptyDoc = openDoc('file:///Huge.cs', '');
+    const emptyIdx = new Index();
+    const emptySvc = new Service(emptyIdx);
+    const tOob = performance.now();
+    expect(emptySvc.complete(emptyDoc, 3_000_000).length).toBeGreaterThanOrEqual(0);
+    expect(emptySvc.hover(emptyDoc, 3_000_000)).toBeUndefined();
+    expect(emptySvc.highlights(emptyDoc, 3_000_000)).toEqual([]);
+    expect(emptySvc.signatureHelp(emptyDoc, 3_000_000)).toBeUndefined();
+    expect(codeActions(emptyDoc, { start: 2_900_000, end: 3_000_000 }, emptySvc)).toEqual([]);
+    expect(performance.now() - tOob).toBeLessThan(50);
+
+    // 2. Linear-time XML doc parser with size/count caps and faithful inline Markdown formatting
+    const validXml = parseXmlDoc(
+      '<summary>Creates <see cref="T:App.List{int}"/> for <paramref name="x"/> using <c>foo &amp; bar</c> and <see href="https://example.com">docs</see>.</summary>'
+      + '<param name="x">Input <see langword="null"/> value.</param>'
+      + '<exception cref="T:System.ArgumentException">Bad arg.</exception>',
+    );
+    expect(validXml.summary).toBe('Creates `App.List<int>` for `x` using `foo & bar` and [docs](https://example.com).');
+    expect(validXml.params.get('x')).toBe('Input `null` value.');
+    expect(validXml.exceptions).toEqual([{ type: 'System.ArgumentException', desc: 'Bad arg.' }]);
+
+    const tDoc = performance.now();
+    const evilXml = '<summary>' + '<c>'.repeat(4000) + '<see cref="X">'.repeat(4000) + '<code>'.repeat(4000) + '</summary>'
+      + '<param name="p">'.repeat(4000);
+    expect(() => parseXmlDoc(evilXml)).not.toThrow();
+    const mediumEvil = '<summary>' + '<c>'.repeat(1000) + '<see cref="X">'.repeat(500) + '<code>'.repeat(1000) + 'a'.repeat(5000) + '</summary>';
+    const parsedMedium = parseXmlDoc(mediumEvil);
+    expect(parsedMedium.summary).toBeDefined();
+    expect((parsedMedium.summary ?? '').length).toBeLessThanOrEqual(2051);
+    const manyParams = Array.from({ length: 120 }, (_, i) => `<param name="p${i}">val</param>`).join('');
+    expect(parseXmlDoc(manyParams).params.size).toBe(64);
+    const giantGapSrc = `/// <summary>Hi</summary>\n${' '.repeat(200_000)}public class A {}`;
+    const giantLex = lex(giantGapSrc);
+    expect(docCommentBefore(giantLex.comments, giantGapSrc, giantGapSrc.indexOf('public'))?.summary).toBe('Hi');
+    expect(performance.now() - tDoc).toBeLessThan(200);
+
+    // 3. Linear-time preprocessor unclosed block comments and attribute-order-independent Cobertura coverage
+    const tPp = performance.now();
+    expect(evalPreprocessorExpr('A ' + '/* '.repeat(5000), new Set(['A']))).toBe(true);
+    expect(evalPreprocessorExpr('A && ' + '/* '.repeat(5000), new Set(['A']))).toBe(false);
+    const cobXml = '<coverage><class filename="A.cs"><line hits="3" number="12"/><line number="15" hits="0"/>'
+      + '<line number="1" '.repeat(4000) + '</class></coverage>';
+    expect(parseCobertura(cobXml).get('A.cs')).toEqual([12]);
+    expect(performance.now() - tPp).toBeLessThan(200);
+
+    // 4. Completion 500-item cap, InlayHints 500-item cap, and bounded top-200 workspaceSymbols
+    const bigMembers = Array.from({ length: 800 }, (_, i) => `public int Prop${i} { get; set; }`).join('\n');
+    const bigVars = Array.from({ length: 700 }, (_, i) => `var v${i} = ${i};`).join('\n');
+    const bigSrc = `namespace Big;\npublic class Giant {\n${bigMembers}\npublic void Run() {\n${bigVars}\nthis.\n}\n}`;
+    const bigDoc = openDoc('file:///Giant.cs', bigSrc);
+    const bigIdx = new Index();
+    bigIdx.set(bigDoc.info);
+    const bigSvc = new Service(bigIdx);
+    const dotOff = bigSrc.indexOf('this.') + 'this.'.length;
+    const comp = bigSvc.complete(bigDoc, dotOff);
+    expect(comp.length).toBeLessThanOrEqual(520);
+    expect(comp.filter((c) => c.kind === 'property').length).toBeLessThanOrEqual(500);
+    const hints = bigSvc.inlayHints(bigDoc, { parameterNames: 'none', varTypes: true, returnTypes: false });
+    expect(hints.length).toBe(500);
+
+    const manyClasses = Array.from({ length: 2500 }, (_, i) => `public class Sym${i} { }`).join('\n') + '\npublic class Sym { }';
+    const wsDoc = openDoc('file:///Many.cs', `namespace Many;\n${manyClasses}`);
+    bigIdx.set(wsDoc.info);
+    const tWs = performance.now();
+    const wsHits = bigSvc.workspaceSymbols('sym');
+    expect(performance.now() - tWs).toBeLessThan(150);
+    expect(wsHits.length).toBe(200);
+    expect(wsHits[0].name).toBe('Sym');
   });
 });

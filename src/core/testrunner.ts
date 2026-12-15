@@ -137,8 +137,10 @@ export function parseCobertura(xml: string): Map<string, number[]> {
     const file = /\bfilename="([^"]+)"/i.exec(attrs)?.[1];
     if (!file) continue;
     const lines = map.get(file) ?? [];
-    for (const lm of body.matchAll(/<line\b[^>]*\bnumber="(\d+)"[^>]*\bhits="(\d+)"/gi)) {
-      if (Number(lm[2]) > 0) lines.push(Number(lm[1]));
+    for (const { attrs: lineAttrs } of scanXmlTag(body, 'line')) {
+      const numM = /\bnumber="(\d+)"/i.exec(lineAttrs);
+      const hitsM = /\bhits="(\d+)"/i.exec(lineAttrs);
+      if (numM && hitsM && Number(hitsM[1]) > 0) lines.push(Number(numM[1]));
     }
     if (lines.length > 0) map.set(file, [...new Set(lines)].sort((a, b) => a - b));
   }

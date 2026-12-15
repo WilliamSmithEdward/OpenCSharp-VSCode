@@ -138,6 +138,7 @@ export class Workspace implements vscode.Disposable {
   private readonly nugetStubs = new Set<string>();
   private readonly nugetByPkg = new Map<string, Set<string>>();
   private readonly inflightNuget = new Set<string>();
+  private readonly checkedNugetPkgs = new Set<string>();
   private readonly words = new Map<string, Uint32Array>();
   private readonly reads = new Map<string, number>();
   private readonly excludes = new Map<string, GlobMatcher[]>();
@@ -173,15 +174,23 @@ export class Workspace implements vscode.Disposable {
     };
 
     const propsWatcher = vscode.workspace.createFileSystemWatcher('**/Directory.{Build,Packages}.props');
+    let propsReloadTimer: ReturnType<typeof setTimeout> | undefined;
+    const schedulePropsReload = (): void => {
+      if (this.disposed) return;
+      if (propsReloadTimer) clearTimeout(propsReloadTimer);
+      propsReloadTimer = setTimeout(() => {
+        propsReloadTimer = undefined;
+        if (this.disposed) return;
+        void vscode.workspace.findFiles('**/*.csproj', this.excludeGlob()).then(async (projUris) => {
+          if (this.disposed) return;
+          await this.indexProjectsBatched(projUris);
+          if (!this.disposed) fireChanged();
+        });
+      }, 150);
+    };
     const onProps = (uri: vscode.Uri): void => {
       if (this.disposed) return;
-      void this.indexPropsFile(uri).then(async () => {
-        if (this.disposed) return;
-        const projUris = await vscode.workspace.findFiles('**/*.csproj', this.excludeGlob());
-        if (this.disposed) return;
-        await Promise.all(projUris.map((u) => this.indexProject(u)));
-        fireChanged();
-      });
+      void this.indexPropsFile(uri).then(schedulePropsReload);
     };
 
     const deleted = new Set<string>();
@@ -244,7 +253,10 @@ export class Workspace implements vscode.Disposable {
     // Ignore file-change events on `**/*` so VS Code's native watcher does not ship IPC traffic for every write in the repo
     const folderWatcher = vscode.workspace.createFileSystemWatcher('**/*', false, true, false);
     this.disposables.push(
-      new vscode.Disposable(() => { if (settle) { clearTimeout(settle); settle = undefined; } }),
+      new vscode.Disposable(() => {
+        if (settle) { clearTimeout(settle); settle = undefined; }
+        if (propsReloadTimer) { clearTimeout(propsReloadTimer); propsReloadTimer = undefined; }
+      }),
       watcher,
       projWatcher,
       propsWatcher,
@@ -270,11 +282,7 @@ export class Workspace implements vscode.Disposable {
       propsWatcher.onDidDelete((uri) => {
         if (this.disposed) return;
         this.propsFiles.delete(uri.toString());
-        void vscode.workspace.findFiles('**/*.csproj', this.excludeGlob()).then(async (uris) => {
-          if (this.disposed) return;
-          await Promise.all(uris.map((u) => this.indexProject(u)));
-          fireChanged();
-        });
+        schedulePropsReload();
       }),
       folderWatcher.onDidCreate((uri) => {
         if (this.disposed || uri.path.endsWith('.cs') || this.excluded(uri)) return;
@@ -334,6 +342,7 @@ export class Workspace implements vscode.Disposable {
     this.nugetStubs.clear();
     this.nugetByPkg.clear();
     this.inflightNuget.clear();
+    this.checkedNugetPkgs.clear();
     this.words.clear();
     this.reads.clear();
     this.excludes.clear();
@@ -564,6 +573,10 @@ export class Workspace implements vscode.Disposable {
         this.index.delete(xmlUri);
       }
     }
+    for (const checkedKey of [...this.checkedNugetPkgs]) {
+      const pkgName = checkedKey.slice(0, checkedKey.indexOf('@'));
+      if (!livePkgs.has(pkgName)) this.checkedNugetPkgs.delete(checkedKey);
+    }
   }
 
   private inheritedPropsFor(uri: vscode.Uri): BuildProps | undefined {
@@ -616,6 +629,13 @@ export class Workspace implements vscode.Disposable {
     }
   }
 
+  private async indexProjectsBatched(uris: readonly vscode.Uri[], aborted?: () => boolean): Promise<void> {
+    for (let i = 0; i < uris.length; i += BATCH) {
+      if (this.disposed || aborted?.()) return;
+      await Promise.all(uris.slice(i, i + BATCH).map((u) => this.indexProject(u)));
+    }
+  }
+
   private async indexNugetDocs(proj: CsProjInfo): Promise<void> {
     if (this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) return;
     const nugetRoot = process.env.NUGET_PACKAGES || join(homedir(), '.nuget', 'packages');
@@ -624,8 +644,11 @@ export class Workspace implements vscode.Disposable {
     for (const pkg of proj.packages) {
       if (this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) break;
       const pkgLower = pkg.name.toLowerCase();
-      const pkgDir = join(nugetRoot, pkgLower);
       let ver = pkg.version?.toLowerCase();
+      const checkKey = `${pkgLower}@${ver ?? ''}`;
+      if (this.checkedNugetPkgs.has(checkKey)) continue;
+      this.checkedNugetPkgs.add(checkKey);
+      const pkgDir = join(nugetRoot, pkgLower);
       if (!ver) {
         if (!existsSync(pkgDir)) continue;
         try {
@@ -758,7 +781,7 @@ export class Workspace implements vscode.Disposable {
           this.projDirCache = undefined;
         }
       }
-      await Promise.all(projUris.map((u) => this.indexProject(u)));
+      await this.indexProjectsBatched(projUris, aborted);
       if (aborted()) return;
       this.pruneNugetStubs();
 

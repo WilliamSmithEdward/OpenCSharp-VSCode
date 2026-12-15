@@ -113,6 +113,7 @@
   "Update": "Update",
   "Update namespace from '{0}' to '{1}'?": "Update namespace from '{0}' to '{1}'?",
   "Update namespaces for {0} moved C# files?": "Update namespaces for {0} moved C# files?",
+  "Updating C# namespaces...": "Updating C# namespaces...",
   "Workspace": "Workspace",
   "Workspace and .NET BCL stub index": "Workspace and .NET BCL stub index",
   "blazor": "blazor",

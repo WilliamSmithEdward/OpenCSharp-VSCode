@@ -441,6 +441,7 @@ function clampOffset(src: string, offset: number): number {
 
 const MAX_COMPLETIONS = 500;
 const MAX_INLAY_HINTS = 500;
+const BOOL_OPS = new Set(['==', '!=', '<', '>', '<=', '>=', '&&', '||']);
 
 export class Service {
   constructor(readonly index: Index) {}
@@ -908,7 +909,6 @@ export class Service {
   /** Infers the C# type string of an expression without guessing on unknowns. */
   inferExprType(doc: Doc, expr: Expr, locals: Map<string, LocalBinding>, enclosingType?: TypeDecl, ns?: string, depth = 0): string | undefined {
     if (depth > 64) return undefined;
-    const BOOL_OPS = new Set(['==', '!=', '<', '>', '<=', '>=', '&&', '||']);
     // Unwrap deep left-leaning binary arithmetic/concatenation chains iteratively so 10,000-term expressions never overflow stack
     while (expr.kind === 'Binary') {
       if (BOOL_OPS.has(expr.op)) return 'bool';

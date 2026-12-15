@@ -4,10 +4,40 @@
 import { dirname, relative } from 'node:path';
 import * as vscode from 'vscode';
 import { namespaceForPath, namespaceMoveEdits, usingUpdateEdits } from './core/move';
-import { rangeOf, type Workspace } from './workspace';
+import { openDoc, type Doc } from './core/service';
+import { decodeSource, rangeOf, readFileBounded, type Workspace } from './workspace';
 
 export function registerMove(workspace: Workspace): vscode.Disposable[] {
+  let disposed = false;
+
+  const loadDocForMove = async (uri: vscode.Uri): Promise<Doc | undefined> => {
+    const uriStr = uri.toString();
+    const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+    if (openTd) {
+      const d = workspace.doc(openTd);
+      return d.src ? d : undefined;
+    }
+    try {
+      const limit = workspace.maxFileSize(uri);
+      let src: string;
+      if (uri.scheme === 'file') {
+        const buf = await readFileBounded(uri.fsPath, limit);
+        if (!buf) return undefined;
+        src = decodeSource(buf);
+      } else {
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        if (bytes.byteLength > limit) return undefined;
+        src = decodeSource(bytes);
+      }
+      if (!src) return undefined;
+      return openDoc(uriStr, src, false, workspace.activeDefines(uri));
+    } catch {
+      return undefined;
+    }
+  };
+
   const handler = vscode.workspace.onDidRenameFiles(async (e) => {
+    if (disposed) return;
     try {
       const pending: {
         newUri: vscode.Uri;
@@ -18,6 +48,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
       }[] = [];
 
       for (const { oldUri, newUri } of e.files) {
+        if (disposed) return;
         if (!newUri.path.toLowerCase().endsWith('.cs')) continue;
         const mode = vscode.workspace.getConfiguration('opencsharp', newUri).get<string>('files.updateNamespaces', 'prompt');
         if (mode === 'never') continue;
@@ -32,13 +63,8 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
         const newNs = namespaceForPath(newRootNs, relative(newProj?.dir ?? folder.uri.fsPath, dirname(newUri.fsPath)));
         if (!oldNs || !newNs || oldNs === newNs) continue;
 
-        let textDoc: vscode.TextDocument;
-        try {
-          textDoc = await vscode.workspace.openTextDocument(newUri);
-        } catch {
-          continue;
-        }
-        const doc = workspace.doc(textDoc);
+        const doc = await loadDocForMove(newUri);
+        if (!doc || disposed) continue;
         const moveEdits = namespaceMoveEdits(doc, oldNs, newNs);
         if (moveEdits.length === 0) continue;
         pending.push({
@@ -50,7 +76,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
         });
       }
 
-      if (pending.length === 0) return;
+      if (pending.length === 0 || disposed) return;
 
       const needsPrompt = pending.some((p) => p.mode === 'prompt');
       if (needsPrompt) {
@@ -60,7 +86,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
           ? vscode.l10n.t("Update namespace from '{0}' to '{1}'?", pending[0].oldNs, pending[0].newNs)
           : vscode.l10n.t('Update namespaces for {0} moved C# files?', pending.length);
         const choice = await vscode.window.showInformationMessage(msg, updateBtn, skipBtn);
-        if (choice !== updateBtn) return;
+        if (choice !== updateBtn || disposed) return;
       }
 
       const wsEdit = new vscode.WorkspaceEdit();
@@ -71,16 +97,27 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
         }
         nsChanges.set(item.oldNs, item.newNs);
       }
-      for (const [oldNs, newNs] of nsChanges) {
-        const searchWord = oldNs.split('.').pop() ?? oldNs;
-        await workspace.visitCandidateDocs(searchWord, (other) => {
-          const otherUri = vscode.Uri.parse(other.uri);
-          for (const ed of usingUpdateEdits(other, oldNs, newNs)) {
-            wsEdit.replace(otherUri, rangeOf(other, ed.span), ed.newText);
+      let cancelled = false;
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Updating C# namespaces...'), cancellable: true },
+        async (_progress, token) => {
+          for (const [oldNs, newNs] of nsChanges) {
+            if (disposed || token.isCancellationRequested) {
+              cancelled = true;
+              return;
+            }
+            const searchWord = oldNs.split('.').pop() ?? oldNs;
+            await workspace.visitCandidateDocs(searchWord, (other) => {
+              const otherUri = vscode.Uri.parse(other.uri);
+              for (const ed of usingUpdateEdits(other, oldNs, newNs)) {
+                wsEdit.replace(otherUri, rangeOf(other, ed.span), ed.newText);
+              }
+            }, token);
           }
-        });
-      }
-      if (wsEdit.size > 0) {
+          if (token.isCancellationRequested) cancelled = true;
+        },
+      );
+      if (!disposed && !cancelled && wsEdit.size > 0) {
         await vscode.workspace.applyEdit(wsEdit);
       }
     } catch {
@@ -88,5 +125,8 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
     }
   });
 
-  return [handler];
+  return [
+    new vscode.Disposable(() => { disposed = true; }),
+    handler,
+  ];
 }

@@ -31,6 +31,8 @@ const ASSIGN_OPS = new Set([
   '=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=', '>>>=', '??=',
 ]);
 
+const IS_NULLABLE_FOLLOW = new Set([';', ',', ')', ']', '}', '&&', '||', '==', '!=', 'and', 'or', '=>', '??', ':']);
+
 export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   const { tokens, comments } = lex(src, defines);
   const errors: ParseError[] = [];
@@ -289,7 +291,6 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     }
 
     // Suffixes: `?`, `*`, `[]`, `[,]` (never consume suffixes past a pending outer `>`)
-    const IS_NULLABLE_FOLLOW = new Set([';', ',', ')', ']', '}', '&&', '||', '==', '!=', 'and', 'or', '=>', '??', ':']);
     while (!atEnd() && pendingGt === 0) {
       if (specLimit >= 0 && pos >= specLimit) return { text: '', span: { start, end: start } };
       if (is('?') && (!inIsPattern || IS_NULLABLE_FOLLOW.has(peek(1).text))) {
@@ -2338,16 +2339,25 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
         if (modifier === 'out') {
           const saved = pos;
           const savedGt = pendingGt;
+          const savedErrs = errors.length;
           if (is('var')) {
             next();
             declType = 'var';
           } else if (isIdentLike(peek()) || is('(') || (is('delegate') && is('*', 1))) {
-            const t = parseTypeRef();
+            const prevLimit = specLimit;
+            specLimit = prevLimit >= 0 ? Math.min(prevLimit, pos + 128) : pos + 128;
+            let t: { text: string; span: Span };
+            try {
+              t = parseTypeRef();
+            } finally {
+              specLimit = prevLimit;
+            }
             if (t.text && peek().kind === 'ident') {
               declType = t.text;
             } else {
               pos = saved;
               pendingGt = savedGt;
+              errors.length = savedErrs;
             }
           }
         }

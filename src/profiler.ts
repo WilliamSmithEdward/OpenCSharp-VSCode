@@ -8,6 +8,9 @@ import { parseSpeedscope, type ParsedProfile, type ProfileFunc } from './core/pr
 import { readFileBounded } from './workspace';
 
 const MAX_PROFILE_BYTES = 50 * 1024 * 1024;
+const MAX_PROFILE_DECORATIONS = 500;
+
+const normPath = (p: string): string => p.replace(/\\/g, '/').toLowerCase();
 
 export interface ProfilerController {
   disposables: vscode.Disposable[];
@@ -17,9 +20,25 @@ export interface ProfilerController {
 export function registerProfiler(): ProfilerController {
   let disposed = false;
   let profile: ParsedProfile | undefined;
+  let funcsByBase = new Map<string, { fn: ProfileFunc; fnNorm: string; abs: boolean }[]>();
   let order: 'self' | 'inclusive' = 'self';
   const shown = new Map<string, string[]>();
   const emitter = new vscode.EventEmitter<ProfileFunc | undefined>();
+
+  const indexProfileFiles = (parsed: ParsedProfile | undefined): void => {
+    funcsByBase = new Map();
+    if (!parsed) return;
+    for (const fn of parsed.functions) {
+      if (!fn.file || !fn.line) continue;
+      const fnNorm = normPath(fn.file);
+      const base = fnNorm.split('/').pop() ?? '';
+      if (!base) continue;
+      const list = funcsByBase.get(base);
+      const entry = { fn, fnNorm, abs: isAbsolute(fn.file) };
+      if (list) list.push(entry);
+      else funcsByBase.set(base, [entry]);
+    }
+  };
 
   const deco = vscode.window.createTextEditorDecorationType({
     after: { color: new vscode.ThemeColor('editorCodeLens.foreground'), margin: '0 0 0 1.5em' },
@@ -33,18 +52,20 @@ export function registerProfiler(): ProfilerController {
         editor.setDecorations(deco, []);
         continue;
       }
-      const normPath = (p: string) => p.replace(/\\/g, '/').toLowerCase();
       const editorFull = normPath(editor.document.uri.fsPath);
       const baseName = editorFull.split('/').pop() ?? '';
+      const candidates = baseName ? funcsByBase.get(baseName) : undefined;
+      if (!candidates || candidates.length === 0) {
+        editor.setDecorations(deco, []);
+        continue;
+      }
       const bestPerLine = new Map<number, ProfileFunc>();
-      for (const fn of profile.functions) {
-        if (!fn.file || !fn.line) continue;
-        const fnNorm = normPath(fn.file);
-        const matchesFile = isAbsolute(fn.file)
+      for (const { fn, fnNorm, abs } of candidates) {
+        const matchesFile = abs
           ? fnNorm === editorFull
-          : (baseName !== '' && (editorFull.endsWith(`/${fnNorm}`) || fnNorm.split('/').pop() === baseName));
+          : (editorFull.endsWith(`/${fnNorm}`) || fnNorm === baseName || fnNorm.endsWith(`/${baseName}`));
         if (matchesFile) {
-          const line = Math.max(0, fn.line - 1);
+          const line = Math.max(0, fn.line! - 1);
           if (line < editor.document.lineCount) {
             const cur = bestPerLine.get(line);
             const score = order === 'self' ? fn.selfMs : fn.inclusiveMs;
@@ -53,9 +74,15 @@ export function registerProfiler(): ProfilerController {
           }
         }
       }
+      let entries = [...bestPerLine.entries()];
+      if (entries.length > MAX_PROFILE_DECORATIONS) {
+        entries.sort((a, b) => (order === 'self' ? b[1].selfMs - a[1].selfMs : b[1].inclusiveMs - a[1].inclusiveMs));
+        entries = entries.slice(0, MAX_PROFILE_DECORATIONS);
+      }
+      entries.sort((a, b) => a[0] - b[0]);
       const opts: vscode.DecorationOptions[] = [];
       const labels: string[] = [];
-      for (const [line, fn] of [...bestPerLine.entries()].sort((a, b) => a[0] - b[0])) {
+      for (const [line, fn] of entries) {
         const text = `${fn.selfMs.toFixed(1)} ms self / ${fn.inclusiveMs.toFixed(1)} ms total`;
         const endCol = editor.document.lineAt(line).text.length;
         opts.push({ range: new vscode.Range(line, endCol, line, endCol), renderOptions: { after: { contentText: text } } });
@@ -144,6 +171,7 @@ export function registerProfiler(): ProfilerController {
       return;
     }
     profile = parsed;
+    indexProfileFiles(parsed);
     await setContext();
   };
 
@@ -153,6 +181,7 @@ export function registerProfiler(): ProfilerController {
       new vscode.Disposable(() => {
         disposed = true;
         profile = undefined;
+        funcsByBase.clear();
         shown.clear();
       }),
       view,
@@ -163,7 +192,7 @@ export function registerProfiler(): ProfilerController {
       vscode.commands.registerCommand('opencsharp.profileProject', () => openFile()),
       vscode.commands.registerCommand('opencsharp.profile.sortBySelf', async () => { order = 'self'; await setContext(); }),
       vscode.commands.registerCommand('opencsharp.profile.sortByInclusive', async () => { order = 'inclusive'; await setContext(); }),
-      vscode.commands.registerCommand('opencsharp.profile.close', async () => { profile = undefined; await setContext(); }),
+      vscode.commands.registerCommand('opencsharp.profile.close', async () => { profile = undefined; funcsByBase.clear(); await setContext(); }),
     ],
   };
 }

@@ -10,7 +10,7 @@ import {
 } from './csproj';
 import { formatCSharp, formatCSharpRange } from './format';
 import { compileGlob, matchesAny } from './glob';
-import { Index } from './index';
+import { baseTypeName, Index } from './index';
 import { evalPreprocessorExpr, lex } from './lexer';
 import { namespaceForPath, namespaceMoveEdits, usingUpdateEdits } from './move';
 import { parseNugetXml } from './nuget';
@@ -2653,5 +2653,65 @@ public class Outer
     expect(performance.now() - tWs).toBeLessThan(150);
     expect(wsHits.length).toBe(200);
     expect(wsHits[0].name).toBe('Sym');
+  });
+
+  it('guards against TFM/property OOM bombs, quadratic obsolete/csproj/baseTypeName scans, unbounded stub candidates, and bad formatter/profile inputs', () => {
+    // 1. Extreme TFM version never loops billions of times
+    const tTfm = performance.now();
+    const hugeTfm = definesForTfm('net999999999.0');
+    expect(hugeTfm.has('NET100_0_OR_GREATER')).toBe(true);
+    expect(hugeTfm.size).toBeLessThan(120);
+    expect(performance.now() - tTfm).toBeLessThan(50);
+
+    // 2. Exponential MSBuild `$(Prop)` expansion and unclosed `<Project ` / `<Sdk ` tags stay bounded & linear
+    const tProj = performance.now();
+    const bombProps = parseBuildProps(
+      `<Project><PropertyGroup><A>${'X'.repeat(3000)}</A><B>${'$(A)'.repeat(40)}</B><C>${'$(B)'.repeat(40)}</C><DefineConstants>$(C)</DefineConstants></PropertyGroup></Project>`,
+    );
+    expect(bombProps.defineConstants.length).toBeLessThanOrEqual(2);
+    const evilCsproj = '<Project ' + '<Project '.repeat(4000) + '<Sdk '.repeat(4000);
+    expect(parseCsProj(evilCsproj, 'file:///Evil.csproj', 'Evil.csproj').sdk).toBeUndefined();
+    expect(parseSolution('<Solution>' + '<Project '.repeat(4000), true)).toEqual([]);
+    expect(performance.now() - tProj).toBeLessThan(200);
+
+    // 3. Linear `baseTypeName` and capped `Index.globalCandidates(undefined)`
+    const tBase = performance.now();
+    expect(baseTypeName('Foo' + '<a'.repeat(5000))).toBe('Foo' + '<a'.repeat(5000));
+    expect(baseTypeName('List<int>?')).toBe('List');
+    expect(baseTypeName('int[]')).toBe('int');
+    expect(baseTypeName('List<int>[]')).toBe('List<int>');
+    expect(performance.now() - tBase).toBeLessThan(50);
+
+    const stubIdx = new Index();
+    const stubSrc = `namespace Stubs;\n${Array.from({ length: 350 }, (_, i) => `public class StubType${i} {}`).join('\n')}`;
+    stubIdx.set(openDoc('file:///Stubs.cs', stubSrc, true).info);
+    expect(stubIdx.globalCandidates().length).toBe(250);
+
+    // 4. Zero-allocation `wordFilter` + `mayMention`, clamped formatter `tabSize`, and sanitized Speedscope frame indices
+    const wf = wordFilter('public class CaféWidget { int _count = 42; }');
+    expect(mayMention(wf, 'CaféWidget')).toBe(true);
+    expect(mayMention(wf, '_count')).toBe(true);
+    expect(() => formatCSharp('class A\n{\nint x;\n}\n', { tabSize: -5, insertSpaces: true, braces: 'keep' })).not.toThrow();
+    expect(() => formatCSharp('class A\n{\nint x;\n}\n', { tabSize: Number.NaN, insertSpaces: true, braces: 'keep' })).not.toThrow();
+    const badFrames = parseSpeedscope(JSON.stringify({
+      shared: { frames: [{ name: 'Ok' }] },
+      profiles: [{ type: 'sampled', samples: [[-1, 1.5, 0]], weights: [10] }],
+    }));
+    expect(badFrames?.functions.map((f) => f.name)).toEqual(['Ok']);
+
+    // 5. Cached block locals keep obsolete checking linear on large methods, and bounded speculative `out` parsing stays clean
+    const obsLines = Array.from({ length: 250 }, () => 'OldMethod();').join('\n');
+    const obsSrc = `using System;\npublic class Obs {\n[Obsolete("old")] public void OldMethod() {}\npublic void Run() {\n${obsLines}\n}\n}`;
+    const obsDoc = openDoc('file:///Obs.cs', obsSrc);
+    const obsIdx = new Index();
+    obsIdx.set(obsDoc.info);
+    const obsSvc = new Service(obsIdx);
+    const tObs = performance.now();
+    const obsProbs = checkDoc(obsDoc, obsSvc, { problems: true });
+    expect(performance.now() - tObs).toBeLessThan(200);
+    expect(obsProbs.filter((p) => p.code === 'obsolete').length).toBe(250);
+
+    const outDoc = openDoc('file:///OutExpr.cs', `public class T { void M(dynamic a) { Foo(out ${'a.'.repeat(300)}b); } }`);
+    expect(outDoc.errors).toEqual([]);
   });
 });

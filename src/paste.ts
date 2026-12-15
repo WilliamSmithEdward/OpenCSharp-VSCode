@@ -44,13 +44,10 @@ export function registerPaste(workspace: Workspace): PasteController {
       if (!sourceUri || sourceUri === document.uri.toString()) return undefined;
       const fromTextDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === sourceUri);
       if (!fromTextDoc) return undefined;
-      if (!mimeUri) {
-        const fromText = fromTextDoc.getText();
-        if (fromText.length > 2_500_000 || !fromText.includes(copied)) return undefined;
-      }
-
       const fromDoc = workspace.doc(fromTextDoc);
       const toDoc = workspace.doc(document);
+      if (!fromDoc.src || !toDoc.src) return undefined;
+      if (!mimeUri && !fromDoc.src.includes(copied)) return undefined;
       const edits = pasteUsingEdits(fromDoc, copied, toDoc, workspace.service);
       if (edits.length === 0) return undefined;
 
@@ -76,5 +73,5 @@ export function registerPaste(workspace: Workspace): PasteController {
     { providedPasteEditKinds: pasteKind ? [pasteKind] : [], copyMimeTypes: [MIME], pasteMimeTypes: ['text/plain', MIME] },
   );
 
-  return { disposables: [disposable] };
+  return { disposables: [disposable, new vscode.Disposable(() => { lastCopyUri = undefined; })] };
 }

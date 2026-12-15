@@ -27,10 +27,13 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
   const profile = raw?.profiles?.[0];
   if (!profile) return undefined;
 
+  const MAX_FRAMES = 100_000;
   const stats = new Map<number, ProfileFunc>();
-  const ensure = (idx: number): ProfileFunc => {
+  const ensure = (idx: number): ProfileFunc | undefined => {
+    if (!Number.isInteger(idx) || idx < 0) return undefined;
     let f = stats.get(idx);
     if (!f) {
+      if (stats.size >= MAX_FRAMES) return undefined;
       const rawFr = frames[idx];
       const fr = rawFr && typeof rawFr === 'object' ? rawFr : {};
       f = {
@@ -51,6 +54,7 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
 
   let totalMs = 0;
   if (profile.type === 'sampled' && Array.isArray(profile.samples) && Array.isArray(profile.weights)) {
+    const seen = new Set<number>();
     for (let i = 0; i < profile.samples.length; i++) {
       const rawStack = profile.samples[i];
       const stack: number[] = Array.isArray(rawStack) ? rawStack : [];
@@ -59,16 +63,16 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
       totalMs += w;
       if (stack.length > 0) {
         const topIdx = stack[stack.length - 1];
-        if (typeof topIdx === 'number' && Number.isFinite(topIdx)) {
+        if (typeof topIdx === 'number') {
           const top = ensure(topIdx);
-          top.selfMs += w;
+          if (top) top.selfMs += w;
         }
-        const seen = new Set<number>();
+        seen.clear();
         for (const fIdx of stack) {
-          if (typeof fIdx !== 'number' || !Number.isFinite(fIdx)) continue;
-          if (!seen.has(fIdx)) {
-            seen.add(fIdx);
-            const fn = ensure(fIdx);
+          if (typeof fIdx !== 'number' || seen.has(fIdx)) continue;
+          seen.add(fIdx);
+          const fn = ensure(fIdx);
+          if (fn) {
             fn.inclusiveMs += w;
             fn.calls++;
           }
@@ -86,15 +90,17 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
         if (atMs < minAt) minAt = atMs;
         if (atMs > maxAt) maxAt = atMs;
       }
-      if (ev.type === 'O' && typeof ev.frame === 'number' && Number.isFinite(ev.frame)) {
+      if (ev.type === 'O' && typeof ev.frame === 'number' && Number.isInteger(ev.frame) && ev.frame >= 0) {
         stack.push({ idx: ev.frame, at: atMs, childMs: 0 });
       } else if (ev.type === 'C' && stack.length > 0) {
         const top = stack.pop()!;
         const dur = Math.max(0, Number.isFinite(atMs) && Number.isFinite(top.at) ? atMs - top.at : 0);
         const fn = ensure(top.idx);
-        fn.inclusiveMs += dur;
-        fn.selfMs += Math.max(0, dur - top.childMs);
-        fn.calls++;
+        if (fn) {
+          fn.inclusiveMs += dur;
+          fn.selfMs += Math.max(0, dur - top.childMs);
+          fn.calls++;
+        }
         if (stack.length > 0) stack[stack.length - 1].childMs += dur;
       }
     }

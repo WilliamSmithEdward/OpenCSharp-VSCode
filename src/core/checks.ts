@@ -6,7 +6,7 @@ import type { BlockStmt, Expr, Span, TypeDecl } from './ast';
 import { walk } from './ast';
 import { baseTypeName } from './index';
 import type { Token } from './lexer';
-import type { Doc, Service } from './service';
+import type { Doc, LocalBinding, Service } from './service';
 
 export type DiagnosticSeverity = 'error' | 'warning' | 'information' | 'hint';
 
@@ -329,6 +329,7 @@ export function checkDoc(doc: Doc, service: Service, opts: CheckOptions): Proble
   };
 
   let baseObsoleteScope: Set<string> | undefined;
+  const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
   const getBaseObsoleteScope = (): Set<string> => {
     if (!baseObsoleteScope) {
       baseObsoleteScope = new Set<string>([
@@ -403,7 +404,7 @@ export function checkDoc(doc: Doc, service: Service, opts: CheckOptions): Proble
       const inObsoleteMethod = ctx.method && 'attributes' in ctx.method
         && ctx.method.attributes.some((a) => a.name.endsWith('Obsolete') || a.name.endsWith('ObsoleteAttribute'));
       if (inObsoleteType || inObsoleteMethod) return;
-      const res = service.resolve(doc, node.start);
+      const res = service.resolve(doc, node.start, scopeLocalsCache);
       if (res?.sym?.deprecated && res.sym.name === node.name && !(res.sym.uri === doc.uri && res.sym.nameSpan.start === node.start)) {
         // Respect `#pragma warning disable <DiagnosticId>` for `[Obsolete(..., DiagnosticId = "...")]` (literal or const ref)
         if (res.sym.obsoleteId) {
@@ -456,7 +457,7 @@ export function checkDoc(doc: Doc, service: Service, opts: CheckOptions): Proble
         // When calling an overloaded method, do not warn if a non-obsolete overload can accept the argument count
         if (parentNode?.kind === 'Call' && res.sym.kind === 'method' && res.sym.container) {
           const owner = service.index.byFqnAll(res.sym.container)[0];
-          const overloads = owner ? service.index.membersOf(owner).filter((m) => m.kind === 'method' && m.name === res.sym!.name) : [];
+          const overloads = owner ? service.index.membersNamed(owner, res.sym.name).filter((m) => m.kind === 'method') : [];
           if (overloads.length > 1) {
             const argCount = parentNode.args.length;
             const accepts = (m: typeof overloads[number]): boolean => {

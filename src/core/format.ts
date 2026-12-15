@@ -249,7 +249,8 @@ export function formatCSharp(
   const parsed = preParsed ?? parse(src, defines);
   if (parsed.errors.length > 0) return undefined;
 
-  const indentUnit = opts.insertSpaces ? ' '.repeat(opts.tabSize) : '\t';
+  const tabSize = Number.isFinite(opts.tabSize) ? Math.max(0, Math.min(16, Math.floor(opts.tabSize))) : 4;
+  const indentUnit = opts.insertSpaces ? ' '.repeat(tabSize) : '\t';
   const eol = src.includes('\r\n') ? '\r\n' : '\n';
   const rawLines = src.split(/\r?\n/);
 

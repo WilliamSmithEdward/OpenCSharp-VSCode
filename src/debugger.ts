@@ -9,6 +9,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
 import { walk } from './core/ast';
 import type { CsProjInfo } from './core/csproj';
@@ -45,6 +46,8 @@ class DotnetDebugSession implements vscode.DebugAdapter {
   private hasBreakpoints = false;
   private disposed = false;
   private readonly outBuf: { stdout: string; stderr: string } = { stdout: '', stderr: '' };
+  private stdoutDec = new StringDecoder('utf8');
+  private stderrDec = new StringDecoder('utf8');
   private flushTimer?: ReturnType<typeof setTimeout>;
 
   private sendEvent(event: string, body?: Record<string, unknown>): void {
@@ -99,6 +102,8 @@ class DotnetDebugSession implements vscode.DebugAdapter {
     c.stdout?.removeAllListeners();
     c.stderr?.removeAllListeners();
     c.removeAllListeners();
+    // Keep a silent error listener so late async spawn/kill errors never crash the extension host
+    c.on('error', () => { /* ignore post-teardown child error */ });
     killProcessTree(c);
   }
 
@@ -176,6 +181,8 @@ class DotnetDebugSession implements vscode.DebugAdapter {
       });
     }
     const extraEnv = dotnetEnvFor(dotnet);
+    this.stdoutDec = new StringDecoder('utf8');
+    this.stderrDec = new StringDecoder('utf8');
     const child = spawn(dotnet, args, {
       cwd,
       detached: process.platform !== 'win32',
@@ -183,13 +190,17 @@ class DotnetDebugSession implements vscode.DebugAdapter {
     });
     this.child = child;
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (this.child === child) this.queueOutput('stdout', chunk.toString('utf8'));
+      if (this.child === child) this.queueOutput('stdout', this.stdoutDec.write(chunk));
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (this.child === child) this.queueOutput('stderr', chunk.toString('utf8'));
+      if (this.child === child) this.queueOutput('stderr', this.stderrDec.write(chunk));
     });
     child.on('exit', (code) => {
       if (this.child !== child) return;
+      const tailOut = this.stdoutDec.end();
+      const tailErr = this.stderrDec.end();
+      if (tailOut) this.outBuf.stdout += tailOut;
+      if (tailErr) this.outBuf.stderr += tailErr;
       this.flushOutput();
       this.child = undefined;
       this.sendEvent('exited', { exitCode: code ?? 0 });
@@ -245,18 +256,25 @@ function buildProjectForDebug(
 ): Promise<{ ok: boolean; output: string }> {
   const extraEnv = dotnetEnvFor(dotnet);
   return Promise.resolve(vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Building {0} for debugging...', label) },
-    () => new Promise<{ ok: boolean; output: string }>((resolve) => {
+    { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Building {0} for debugging...', label), cancellable: true },
+    (_progress, token) => new Promise<{ ok: boolean; output: string }>((resolve) => {
+      if (token.isCancellationRequested) {
+        resolve({ ok: false, output: '' });
+        return;
+      }
+      let cancelSub: vscode.Disposable | undefined;
       const child = execFile(
         dotnet,
         ['build', projectPath, '-c', 'Debug', '--nologo'],
         { cwd, timeout: 120000, maxBuffer: 8 * 1024 * 1024, env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
         (err, stdout, stderr) => {
           activeBuilds.delete(child);
-          resolve({ ok: !err, output: `${stdout ?? ''}\n${stderr ?? ''}`.trim() });
+          cancelSub?.dispose();
+          resolve({ ok: !err && !token.isCancellationRequested, output: `${stdout ?? ''}\n${stderr ?? ''}`.trim() });
         },
       );
       activeBuilds.add(child);
+      cancelSub = token.onCancellationRequested(() => killProcessTree(child));
     }),
   ));
 }
@@ -404,16 +422,17 @@ export function registerDebugger(workspace?: Workspace): vscode.Disposable[] {
       const out: vscode.InlineValue[] = [];
       if (workspace) {
         const doc = workspace.doc(document);
+        if (!doc.src) return out;
         const minOff = document.offsetAt(viewPort.start);
         const maxOff = document.offsetAt(viewPort.end);
         const seen = new Set<number>();
         const pushVar = (name: string, span: { start: number; end: number }) => {
-          if (!name || name === '_' || span.end < minOff || span.start > maxOff || seen.has(span.start)) return;
+          if (out.length >= 200 || !name || name === '_' || span.end < minOff || span.start > maxOff || seen.has(span.start)) return;
           seen.add(span.start);
           out.push(new vscode.InlineValueVariableLookup(rangeOf(doc, span), name, false));
         };
         walk(doc.ast, (node) => {
-          if (node.end < minOff || node.start > maxOff) return false;
+          if (out.length >= 200 || node.end < minOff || node.start > maxOff) return false;
           if (node.kind === 'LocalVarDecl') pushVar(node.name, node.nameSpan);
           else if (node.kind === 'Param') pushVar(node.name, node.nameSpan);
           else if (node.kind === 'ForEach') pushVar(node.varName, node.varSpan);

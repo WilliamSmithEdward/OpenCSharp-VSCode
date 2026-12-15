@@ -111,7 +111,7 @@ export function clrNameOf(typeName: string): string {
 export function detach(s: string): string {
   if (s.length < 13) return s;
   const parts: string[] = [];
-  for (let i = 0; i < s.length; i += 8) parts.push(s.slice(i, i + 8));
+  for (let i = 0; i < s.length; i += 12) parts.push(s.slice(i, i + 12));
   return parts.join('');
 }
 
@@ -180,9 +180,14 @@ function isObsolete(attrs: readonly AttributeNode[]): boolean {
   return attrs.some((a) => shortAttrName(a.name) === 'Obsolete');
 }
 
+const MAX_OBSOLETE_ATTR_LEN = 4096;
+const MAX_FRAMEWORK_KEYS = 512;
+const MAX_KEY_NAME_LEN = 256;
+
 function obsoleteIdOf(attrs: readonly AttributeNode[], src: string): string | undefined {
   for (const a of attrs) {
     if (shortAttrName(a.name) !== 'Obsolete') continue;
+    if (a.end - a.start > MAX_OBSOLETE_ATTR_LEN) continue;
     const raw = src.slice(a.start, a.end);
     const lit = /\bDiagnosticId\s*=\s*"([^"]+)"/.exec(raw);
     if (lit) return detach(lit[1].toLowerCase());
@@ -203,12 +208,14 @@ function detectTestAttr(attrs: readonly AttributeNode[]): 'xunit' | 'nunit' | 'm
 }
 
 function extractRouteAttr(attrs: readonly AttributeNode[], keys: FrameworkKeyUse[]): void {
+  if (keys.length >= MAX_FRAMEWORK_KEYS) return;
   for (const a of attrs) {
+    if (keys.length >= MAX_FRAMEWORK_KEYS) break;
     const n = shortAttrName(a.name);
     if (n === 'Route' || n === 'HttpGet' || n === 'HttpPost' || n === 'HttpPut' || n === 'HttpDelete' || n === 'HttpPatch') {
       const first = a.args[0];
-      if (first && first.kind === 'Literal' && first.litKind === 'string') {
-        const val = detach(first.raw.replace(/^[$@"]+|"$/g, ''));
+      if (first && first.kind === 'Literal' && first.litKind === 'string' && first.raw.length <= MAX_KEY_NAME_LEN + 8) {
+        const val = detach(first.raw.replace(/^[$@"]+|"$/g, '').slice(0, MAX_KEY_NAME_LEN));
         if (val) {
           keys.push({ kind: 'route', name: val, span: spanOf(first), declares: true });
         }
@@ -469,23 +476,24 @@ export function extractSymbols(uri: string, src: string, ast: CompilationUnit, c
   for (const m of ast.members) visitDecl(m, '');
 
   // Framework call-site keys: ASP.NET Minimal APIs (`MapGet("/path", ...)`), DI (`AddScoped<IFoo, Foo>()`)
-  if (/(?:Map(?:Get|Post|Put|Delete|Patch)|Add(?:Scoped|Singleton|Transient))\b/.test(src)) {
+  if (keys.length < MAX_FRAMEWORK_KEYS && /(?:Map(?:Get|Post|Put|Delete|Patch)|Add(?:Scoped|Singleton|Transient))\b/.test(src)) {
     walk(ast, (node) => {
+      if (keys.length >= MAX_FRAMEWORK_KEYS) return false;
       if (node.kind === 'Call' && node.callee.kind === 'Member') {
         const m = node.callee.member;
         if (m === 'MapGet' || m === 'MapPost' || m === 'MapPut' || m === 'MapDelete' || m === 'MapPatch') {
           const arg0 = node.args[0]?.expr;
-          if (arg0 && arg0.kind === 'Literal' && arg0.litKind === 'string') {
-            const val = detach(arg0.raw.replace(/^[$@"]+|"$/g, ''));
+          if (arg0 && arg0.kind === 'Literal' && arg0.litKind === 'string' && arg0.raw.length <= MAX_KEY_NAME_LEN + 8) {
+            const val = detach(arg0.raw.replace(/^[$@"]+|"$/g, '').slice(0, MAX_KEY_NAME_LEN));
             if (val) keys.push({ kind: 'route', name: val, span: spanOf(arg0), declares: true });
           }
         } else if ((m === 'AddScoped' || m === 'AddSingleton' || m === 'AddTransient') && node.typeArgs && node.typeArgs.length >= 1) {
           keys.push({
             kind: 'di',
-            name: detach(node.typeArgs[0]),
+            name: detach(node.typeArgs[0].slice(0, MAX_KEY_NAME_LEN)),
             span: spanOf(node.callee.memberSpan),
             declares: true,
-            target: detach(node.typeArgs[1] ?? node.typeArgs[0]),
+            target: detach((node.typeArgs[1] ?? node.typeArgs[0]).slice(0, MAX_KEY_NAME_LEN)),
           });
         }
       }

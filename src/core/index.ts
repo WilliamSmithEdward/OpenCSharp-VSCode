@@ -10,7 +10,17 @@ import { clrNameOf, type FileInfo, type FrameworkKeyKind, type FrameworkKeyUse, 
 
 export function baseTypeName(raw: string): string {
   if (typeof raw !== 'string') return '';
-  return raw.trim().replace(/\?$/, '').replace(/<.*>$/, '').replace(/\[.*\]$/, '');
+  let s = raw.trim();
+  if (s.endsWith('?')) s = s.slice(0, -1);
+  if (s.endsWith('>')) {
+    const lt = s.indexOf('<');
+    if (lt >= 0) s = s.slice(0, lt);
+  }
+  if (s.endsWith(']')) {
+    const lb = s.indexOf('[');
+    if (lb >= 0) s = s.slice(0, lb);
+  }
+  return s;
 }
 
 function extensionKeyOf(raw: string): string {
@@ -88,7 +98,10 @@ export class Index {
     if (firstChar) return this.globalsByChar.get(firstChar) ?? [];
     const out: Sym[] = [];
     for (const list of this.globalsByChar.values()) {
-      for (const s of list) out.push(s);
+      for (const s of list) {
+        out.push(s);
+        if (out.length >= 250) return out;
+      }
     }
     return out;
   }
@@ -151,12 +164,15 @@ export class Index {
   }
 
   set(info: FileInfo): void {
+    const prevHadGlobals = (this.files.get(info.uri)?.globalUsings.length ?? 0) > 0;
     this.delete(info.uri);
     this.memberCache.clear();
     this.memberByNameCache.clear();
     this.children = undefined;
-    this.cachedGlobalUsings = undefined;
-    this.cachedGlobalStaticUsings = undefined;
+    if (prevHadGlobals || info.globalUsings.length > 0) {
+      this.cachedGlobalUsings = undefined;
+      this.cachedGlobalStaticUsings = undefined;
+    }
     this.files.set(info.uri, info);
 
     const indexSym = (sym: Sym, isTopLevel: boolean): void => {
@@ -217,8 +233,10 @@ export class Index {
     this.memberCache.clear();
     this.memberByNameCache.clear();
     this.children = undefined;
-    this.cachedGlobalUsings = undefined;
-    this.cachedGlobalStaticUsings = undefined;
+    if (info.globalUsings.length > 0) {
+      this.cachedGlobalUsings = undefined;
+      this.cachedGlobalStaticUsings = undefined;
+    }
 
     const fqns = new Set<string>();
     const shorts = new Set<string>();

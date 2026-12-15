@@ -6,6 +6,8 @@ import * as vscode from 'vscode';
 import { extractRazorCodeMembers, parseRazor, RAZOR_DIRECTIVES } from './core/razor';
 import type { SymKind } from './core/symbols';
 
+const MAX_RAZOR_BYTES = 2_000_000;
+
 function mapRazorMemberKind(k: SymKind): vscode.SymbolKind {
   switch (k) {
     case 'method': return vscode.SymbolKind.Method;
@@ -44,6 +46,7 @@ export function registerRazor(): vscode.Disposable[] {
   const outline = vscode.languages.registerDocumentSymbolProvider(selector, {
     provideDocumentSymbols(document) {
       const src = document.getText();
+      if (src.length > MAX_RAZOR_BYTES) return [];
       const parsed = parseRazor(src);
       const out: vscode.DocumentSymbol[] = [];
       const maxLine = Math.max(0, document.lineCount - 1);
@@ -70,7 +73,9 @@ export function registerRazor(): vscode.Disposable[] {
 
   const folding = vscode.languages.registerFoldingRangeProvider(selector, {
     provideFoldingRanges(document) {
-      const parsed = parseRazor(document.getText());
+      const src = document.getText();
+      if (src.length > MAX_RAZOR_BYTES) return [];
+      const parsed = parseRazor(src);
       return parsed.codeBlocks
         .filter((b) => b.endLine > b.startLine)
         .map((b) => new vscode.FoldingRange(b.startLine, b.endLine));

@@ -156,6 +156,11 @@ export function parseRazor(src: string): RazorDoc {
           i = p;
           continue;
         }
+        // Skip non-raw `$` runs in O(1) so `$$$$$...` cannot cause O(N^2) rescanning
+        if (ch === 36 && p > i + 1) {
+          i = p - 1;
+          continue;
+        }
       }
       // Skip C# verbatim and interpolated verbatim strings (`@"..."`, `$@"..."`, `@$"..."`)
       const isVerbatim = (ch === 64 && masked.charCodeAt(i + 1) === 34)

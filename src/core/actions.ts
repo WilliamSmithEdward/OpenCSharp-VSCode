@@ -120,7 +120,7 @@ export function addUsingEdit(doc: Doc, namespace: string): TextEdit | undefined 
   if (headerEnd > 0) {
     const nl = doc.src.indexOf('\n', headerEnd);
     let insertAt = nl >= 0 ? nl + 1 : headerEnd;
-    const after = doc.src.slice(insertAt);
+    const after = doc.src.slice(insertAt, insertAt + 256);
     const blankMatch = /^[ \t]*\r?\n/.exec(after);
     if (blankMatch) {
       insertAt += blankMatch[0].length;

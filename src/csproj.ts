@@ -3,18 +3,34 @@
  */
 import { basename, dirname } from 'node:path';
 import * as vscode from 'vscode';
-import { inferCSharpVersion, isTestProject, parseCsProj } from './core/csproj';
+import { inferCSharpVersion, isTestProject, parseCsProj, type CsProjInfo } from './core/csproj';
 import type { Workspace } from './workspace';
+
+const MAX_CSPROJ_BYTES = 2_000_000;
 
 export function registerCsProj(workspace?: Workspace): vscode.Disposable[] {
   const csprojSelector: vscode.DocumentSelector = { pattern: '**/*.csproj' };
+  const parsedCache = new Map<string, { version: number; info?: CsProjInfo }>();
+
+  const parseCached = (document: vscode.TextDocument): CsProjInfo | undefined => {
+    const key = document.uri.toString();
+    const hit = parsedCache.get(key);
+    if (hit && hit.version === document.version) return hit.info;
+    const text = document.getText();
+    const info = text.length <= MAX_CSPROJ_BYTES
+      ? parseCsProj(text, key, basename(document.uri.fsPath))
+      : undefined;
+    parsedCache.set(key, { version: document.version, info });
+    return info;
+  };
 
   const codeLens = vscode.languages.registerCodeLensProvider(csprojSelector, {
     provideCodeLenses(document) {
       if (!vscode.workspace.isTrusted) return [];
       const top = new vscode.Range(0, 0, 0, 0);
       const arg = { dir: dirname(document.uri.fsPath), proj: workspace?.index.projects.get(document.uri.toString()) };
-      const info = arg.proj ?? parseCsProj(document.getText(), document.uri.toString(), basename(document.uri.fsPath));
+      const info = arg.proj ?? parseCached(document);
+      if (!info) return [];
       const lenses = [
         new vscode.CodeLens(top, { title: '$(tools) Build', command: 'opencsharp.buildProject', arguments: [arg] }),
       ];
@@ -32,7 +48,8 @@ export function registerCsProj(workspace?: Workspace): vscode.Disposable[] {
   const hover = vscode.languages.registerHoverProvider(csprojSelector, {
     provideHover(document, position) {
       const indexed = workspace?.index.projects.get(document.uri.toString());
-      const info = parseCsProj(document.getText(), document.uri.toString(), basename(document.uri.fsPath));
+      const info = parseCached(document);
+      if (!info) return undefined;
       const pkg = info.packages.find((p) => p.line === position.line);
       if (pkg) {
         const effectiveVer = pkg.version ?? indexed?.packages.find((p) => p.name.toLowerCase() === pkg.name.toLowerCase())?.version;
@@ -61,5 +78,9 @@ export function registerCsProj(workspace?: Workspace): vscode.Disposable[] {
     },
   });
 
-  return [codeLens, hover];
+  const onClose = vscode.workspace.onDidCloseTextDocument((doc) => {
+    parsedCache.delete(doc.uri.toString());
+  });
+
+  return [codeLens, hover, onClose, new vscode.Disposable(() => parsedCache.clear())];
 }

@@ -1114,10 +1114,36 @@ export class Service {
   }
 
   /** Resolves the symbol or local binding under `offset`. */
-  resolve(doc: Doc, offset: number): { sym?: Sym; local?: LocalBinding; span: Span } | undefined {
+  resolve(doc: Doc, offset: number, scopeLocalsCache?: Map<number, Map<string, LocalBinding>>): { sym?: Sym; local?: LocalBinding; span: Span } | undefined {
     const ctx = this.enclosingContext(doc, offset);
     let cachedLocals: Map<string, LocalBinding> | undefined;
-    const getLocals = (): Map<string, LocalBinding> => (cachedLocals ??= this.localsAt(doc, offset));
+    const getLocals = (): Map<string, LocalBinding> => {
+      if (cachedLocals) return cachedLocals;
+      if (scopeLocalsCache) {
+        let scopeNode: Node | undefined;
+        for (let pi = ctx.path.length - 1; pi >= 0; pi--) {
+          const k = ctx.path[pi].kind;
+          if (
+            k === 'Block' || k === 'SwitchSection' || k === 'Lambda' || k === 'LocalFunc'
+            || k === 'ForEach' || k === 'For' || k === 'UsingStmt' || k === 'Catch'
+            || k === 'Query' || k === 'SwitchArm' || k === 'Method' || k === 'Constructor'
+          ) {
+            scopeNode = ctx.path[pi];
+            break;
+          }
+        }
+        if (scopeNode) {
+          let scoped = scopeLocalsCache.get(scopeNode.start);
+          if (!scoped) {
+            scoped = this.localsAt(doc, scopeNode.end);
+            scopeLocalsCache.set(scopeNode.start, scoped);
+          }
+          cachedLocals = scoped;
+          return scoped;
+        }
+      }
+      return (cachedLocals = this.localsAt(doc, offset));
+    };
 
     // 1. Check if cursor is on a declaration name
     for (let i = ctx.path.length - 1; i >= 0; i--) {
@@ -1838,6 +1864,7 @@ export class Service {
 
     const hits: HighlightHit[] = [];
     const seen = new Set<number>();
+    const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
 
     for (let i = 0; i < doc.tokens.length; i++) {
       const tok = doc.tokens[i];
@@ -1850,11 +1877,11 @@ export class Service {
           // Never treat member accesses (`obj.name`), named arguments (`Foo(name: x)`), object-init props, or shadowed inner bindings as the same local
           if (prevTok && (prevTok.text === '.' || prevTok.text === '?.' || prevTok.text === '->' || prevTok.text === '::')) continue;
           if (nextTok?.text === ':' && prevTok?.text !== '?') continue;
-          const curRes = this.resolve(doc, tok.start);
+          const curRes = this.resolve(doc, tok.start, scopeLocalsCache);
           if (curRes?.sym) continue;
           if (curRes?.local && curRes.local.span.start !== res.local.span.start) continue;
         } else if (res.sym) {
-          const curRes = this.resolve(doc, tok.start);
+          const curRes = this.resolve(doc, tok.start, scopeLocalsCache);
           if (curRes?.local) continue;
           if (curRes?.sym && curRes.sym.fqn !== res.sym.fqn) {
             const isMatchingCtor = isTypeTarget && curRes.sym.kind === 'constructor' && curRes.sym.container === res.sym.fqn;
@@ -1924,10 +1951,11 @@ export class Service {
       tokensToScan = d.tokens;
     }
     const hits: LocationHit[] = [];
+    const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
     for (const tok of tokensToScan) {
       if (prefiltered || (tok.kind === 'ident' && tok.text === target.name)) {
         if (!includeDeclaration && d.uri === target.uri && tok.start === target.nameSpan.start) continue;
-        const resolved = this.resolve(d, tok.start);
+        const resolved = this.resolve(d, tok.start, scopeLocalsCache);
         if (resolved?.local) continue;
         if (resolved?.sym && resolved.sym.fqn !== target.fqn) {
           const isMatchingCtor = isTypeTarget && resolved.sym.kind === 'constructor' && resolved.sym.container === target.fqn;

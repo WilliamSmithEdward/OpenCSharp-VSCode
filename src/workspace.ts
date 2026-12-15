@@ -502,9 +502,10 @@ export class Workspace implements vscode.Disposable {
     const src = document.getText();
     const openLimit = Math.max(this.maxFileSize(document.uri), MAX_OPEN_DOC_BYTES);
     if (src.length > openLimit) {
+      // Do not pin a duplicate multi-MB source buffer in Workspace.open alongside VS Code's own TextDocument model
       const empty: Doc = {
         uri: key,
-        src,
+        src: '',
         ast: { kind: 'CompilationUnit', usings: [], attributes: [], members: [], topLevelStmts: [], start: 0, end: 0 },
         tokens: [],
         comments: [],

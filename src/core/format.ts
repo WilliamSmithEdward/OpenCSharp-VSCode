@@ -202,6 +202,11 @@ function scanLineBraces(line: string, state: ScanState): { opens: number; closes
         }
         continue;
       }
+      if (ch === 36) {
+        sawCode = true;
+        while (i < len && line.charCodeAt(i) === 36) i++;
+        continue;
+      }
     }
 
     // Char literal
@@ -306,6 +311,7 @@ export function formatCSharp(
   }
 
   // Pass 2: Indentation pass preserving verbatim/raw string lines verbatim and handling #if/#else stacks
+  const MAX_INDENT_LEVEL = 64;
   const state: ScanState = { inBlockComment: false, inVerbatimString: false, inInterpolatedString: false, verbatimInterpolated: false, braceDepth: 0, rawQuotes: 0 };
   let level = 0;
   const ifStack: number[] = [];
@@ -326,7 +332,7 @@ export function formatCSharp(
     }
 
     if (state.inBlockComment) {
-      out.push(indentUnit.repeat(level) + (trimmed.startsWith('*') ? ' ' : '') + trimmed);
+      out.push(indentUnit.repeat(Math.min(level, MAX_INDENT_LEVEL)) + (trimmed.startsWith('*') ? ' ' : '') + trimmed);
       const { opens: bcOpens, closes: bcCloses } = scanLineBraces(line, state);
       level = Math.max(0, level + bcOpens - bcCloses);
       continue;
@@ -334,7 +340,7 @@ export function formatCSharp(
 
     if (trimmed.startsWith('#')) {
       if (/^#\s*if\b/.test(trimmed)) {
-        ifStack.push(level);
+        if (ifStack.length < 256) ifStack.push(level);
         out.push(trimmed);
       } else if (/^#\s*(?:elif|else)\b/.test(trimmed)) {
         if (ifStack.length > 0) level = ifStack[ifStack.length - 1];
@@ -343,7 +349,7 @@ export function formatCSharp(
         if (ifStack.length > 0) ifStack.pop();
         out.push(trimmed);
       } else if (/^#\s*(?:region|endregion)\b/.test(trimmed)) {
-        out.push(indentUnit.repeat(level) + trimmed);
+        out.push(indentUnit.repeat(Math.min(level, MAX_INDENT_LEVEL)) + trimmed);
       } else {
         out.push(trimmed);
       }
@@ -351,7 +357,7 @@ export function formatCSharp(
     }
 
     const { opens, closes, leadingClose } = scanLineBraces(trimmed, state);
-    const lineLevel = Math.max(0, level - leadingClose);
+    const lineLevel = Math.min(MAX_INDENT_LEVEL, Math.max(0, level - leadingClose));
     const entersMultilineString = state.inVerbatimString || state.inInterpolatedString || state.rawQuotes > 0;
     // Preserve trailing spaces when the line opens a multiline verbatim/raw/interpolated string
     out.push(indentUnit.repeat(lineLevel) + (entersMultilineString ? line.trimStart() : trimmed));

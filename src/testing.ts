@@ -2,14 +2,16 @@
  * VS Code Testing view controller for xUnit, NUnit, and MSTest via `dotnet test`.
  */
 import { execFile, type ChildProcess } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { buildDotnetTestFilter, discoverTests, parseTrx } from './core/testrunner';
 import { splitCommandArgs } from './core/tools';
 import { activeFolder, dotnetEnvFor, ensureDotnetSdk, killProcessTree } from './launchpad';
-import { rangeOf, type Workspace } from './workspace';
+import { rangeOf, readFileBounded, type Workspace } from './workspace';
+
+const MAX_TRX_BYTES = 32 * 1024 * 1024;
 
 export interface TestingController {
   disposables: vscode.Disposable[];
@@ -164,8 +166,12 @@ export function registerTesting(workspace: Workspace): TestingController {
       if (disposed || token.isCancellationRequested) return;
 
       try {
-        const xml = await readFile(trxPath, 'utf8');
-        const results = parseTrx(xml);
+        const buf = await readFileBounded(trxPath, MAX_TRX_BYTES);
+        if (!buf) {
+          for (const t of targets) run.errored(t, new vscode.TestMessage('TRX test report exceeded the 32 MB size limit.'));
+          return;
+        }
+        const results = parseTrx(buf.toString('utf8'));
         for (const t of targets) {
           let matches = results.filter((r) => {
             const norm = r.testName.replace(/\+/g, '.');

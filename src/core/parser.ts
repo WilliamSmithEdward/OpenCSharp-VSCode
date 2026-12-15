@@ -36,6 +36,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   const errors: ParseError[] = [];
   let pos = 0;
   let depth = 0;
+  let specLimit = -1;
 
   const peek = (offset = 0): Token => tokens[Math.min(pos + offset, tokens.length - 1)];
   const atEnd = (): boolean => peek().kind === 'eof';
@@ -223,6 +224,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   /** Parses a C# type expression (primitives, generics, tuples, nullable `?`, arrays `[]`, pointers `*`). */
   function parseTypeRef(inIsPattern = false): { text: string; span: Span } {
     const start = peek().start;
+    if (specLimit >= 0 && pos >= specLimit) return { text: '', span: { start, end: start } };
     return enter({ text: '', span: { start, end: start } }, () => {
     let text = '';
 
@@ -231,6 +233,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       next();
       const parts: string[] = [];
       while (!atEnd() && !is(')')) {
+        if (specLimit >= 0 && pos >= specLimit) return { text: '', span: { start, end: start } };
         const sub = parseTypeRef();
         let part = sub.text;
         if (peek().kind === 'ident' && !is(',', 0) && !is(')', 0)) {
@@ -267,6 +270,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
         text += '::' + next().text;
       }
       while (true) {
+        if (specLimit >= 0 && pos >= specLimit) return { text: '', span: { start, end: start } };
         if (is('<') && looksLikeTypeArgList()) {
           text += parseTypeArgListText();
           if (pendingGt > 0) break;
@@ -287,6 +291,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     // Suffixes: `?`, `*`, `[]`, `[,]` (never consume suffixes past a pending outer `>`)
     const IS_NULLABLE_FOLLOW = new Set([';', ',', ')', ']', '}', '&&', '||', '==', '!=', 'and', 'or', '=>', '??', ':']);
     while (!atEnd() && pendingGt === 0) {
+      if (specLimit >= 0 && pos >= specLimit) return { text: '', span: { start, end: start } };
       if (is('?') && (!inIsPattern || IS_NULLABLE_FOLLOW.has(peek(1).text))) {
         next();
         text += '?';
@@ -524,7 +529,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     if (peek(1).kind === 'ident' && is('=', 2)) return true;
     // Namespace directive: `using A.B.C;` (dotted identifiers immediately followed by `;`)
     let i = 1;
-    while (pos + i < tokens.length - 1) {
+    while (pos + i < tokens.length - 1 && i < 128) {
       const t = peek(i);
       if (t.kind !== 'ident' && t.kind !== 'keyword') return false;
       i++;
@@ -734,15 +739,26 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       const members: Decl[] = [];
       let bodySpan: Span | undefined;
       if (is('{')) {
-        const open = next();
-        while (!atEnd() && !is('}')) {
-          const before = pos;
-          const m = parseTypeMember('extension');
-          if (m) members.push(...m);
-          if (pos === before) next();
+        if (depth >= MAX_DEPTH) {
+          const open = peek();
+          skipBalanced('{', '}');
+          bodySpan = { start: open.start, end: tokens[Math.max(0, pos - 1)].end };
+        } else {
+          depth++;
+          try {
+            const open = next();
+            while (!atEnd() && !is('}')) {
+              const before = pos;
+              const m = parseTypeMember('extension');
+              if (m) members.push(...m);
+              if (pos === before) next();
+            }
+            const close = expect('}');
+            bodySpan = { start: open.start, end: close.end };
+          } finally {
+            depth--;
+          }
         }
-        const close = expect('}');
-        bodySpan = { start: open.start, end: close.end };
       }
       return {
         kind: 'Type',
@@ -1240,7 +1256,12 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   }
 
   function parseBlock(): BlockStmt {
-    const open = expect('{');
+    const open = peek();
+    if (is('{') && depth >= MAX_DEPTH) {
+      skipBalanced('{', '}');
+      return { kind: 'Block', stmts: [], start: open.start, end: tokens[Math.max(0, pos - 1)].end };
+    }
+    expect('{');
     const stmts: Stmt[] = [];
     enter(undefined, () => {
       while (!atEnd() && !is('}')) {
@@ -1275,8 +1296,10 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     // `Type name = ...` or `Type name;` or `Type name(` (local function)
     const saved = pos;
     const savedGt = pendingGt;
+    const prevLimit = specLimit;
+    specLimit = prevLimit >= 0 ? Math.min(prevLimit, pos + 128) : pos + 128;
     try {
-      while (MODIFIERS.has(peek().text)) {
+      while (MODIFIERS.has(peek().text) && pos - saved < 32) {
         if (is('new')) return false;
         next();
       }
@@ -1287,6 +1310,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       const afterName = peek(1).text;
       return afterName === '=' || afterName === ';' || afterName === ',' || afterName === '(' || afterName === '<';
     } finally {
+      specLimit = prevLimit;
       pos = saved;
       pendingGt = savedGt;
     }
@@ -1674,11 +1698,20 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     const saved = pos;
     const savedGt = pendingGt;
     try {
-      while (is('[')) {
-        const before = pos;
-        skipBalanced('[', ']');
-        if (pos === before) return false;
+      let off = 0;
+      while (is('[', off) && off < 128) {
+        let br = 1;
+        off++;
+        while (pos + off < tokens.length - 1 && br > 0 && off < 128) {
+          const t = peek(off).text;
+          if (t === '[') br++;
+          else if (t === ']') br--;
+          off++;
+        }
+        if (br !== 0) return false;
       }
+      if (off === 0 || is('[', off)) return false;
+      pos = saved + off;
       return looksLikeLocalDecl();
     } finally {
       pos = saved;
@@ -1750,11 +1783,14 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     if (!isIdentLike(peek(1)) && !is('(', 1)) return false;
     const saved = pos;
     const savedGt = pendingGt;
+    const prevLimit = specLimit;
+    specLimit = prevLimit >= 0 ? Math.min(prevLimit, pos + 128) : pos + 128;
     try {
       next(); // from
       const t = parseTypeRef();
       return Boolean(t.text) && peek().kind === 'ident' && is('in', 1);
     } finally {
+      specLimit = prevLimit;
       pos = saved;
       pendingGt = savedGt;
     }
@@ -1838,12 +1874,12 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
 
   function looksLikeLambda(): boolean {
     let off = 0;
-    // Skip C# 10+ lambda attributes `[Attr(...)]`
-    while (is('[', off)) {
+    // Skip C# 10+ lambda attributes `[Attr(...)]` (bounded to avoid O(N^2) scans on malformed bracket runs)
+    while (is('[', off) && off < 128) {
       let br = 1;
       off++;
       let steps = 0;
-      while (pos + off < tokens.length - 1 && br > 0 && steps < 64) {
+      while (pos + off < tokens.length - 1 && br > 0 && steps < 64 && off < 128) {
         const t = peek(off);
         if (t.text === '[') br++;
         else if (t.text === ']') br--;
@@ -1852,7 +1888,9 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       }
       if (br !== 0) return false;
     }
-    while ((is('async', off) && !is('=>', off + 1)) || is('static', off)) off++;
+    if (is('[', off)) return false;
+    while (((is('async', off) && !is('=>', off + 1)) || is('static', off)) && off < 128) off++;
+    if (off >= 128) return false;
     if (peek(off).kind === 'ident' && is('=>', off + 1)) return true;
     if (is('(', off)) {
       const after = scanBalancedParenEnd(off);
@@ -2242,6 +2280,8 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   function looksLikeCast(inIsPattern = false): boolean {
     const saved = pos;
     const savedGt = pendingGt;
+    const prevLimit = specLimit;
+    specLimit = prevLimit >= 0 ? Math.min(prevLimit, pos + 128) : pos + 128;
     try {
       if (!eat('(')) return false;
       if (!isIdentLike(peek()) && !is('(') && !(is('delegate') && is('*', 1))) return false;
@@ -2271,6 +2311,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
         || nextTok.text === 'delegate' || nextTok.text === 'static'
         || nextTok.text === '~' || nextTok.text === '!';
     } finally {
+      specLimit = prevLimit;
       pos = saved;
       pendingGt = savedGt;
     }
@@ -2447,7 +2488,9 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
             }
           }
           let when: Expr | undefined;
-          if (eat('when')) when = parseTernary();
+          if (eat('when')) {
+            when = enter<Expr>({ kind: 'Literal', litKind: 'null', raw: '', start: peek().start, end: peek().end }, () => parseTernary());
+          }
           if (eat('=>')) {
             const result = parseExpr();
             arms.push({ kind: 'SwitchArm', patternType, varName, varSpan, when, result, start: armStart, end: result.end });
@@ -2669,6 +2712,27 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     return { kind: 'Literal', litKind: 'null', raw: '', start: t.start, end: t.end };
   }
 
+  function looksLikeTopDecl(): boolean {
+    let off = 0;
+    while (is('[', off) && off < 128) {
+      let br = 1;
+      off++;
+      while (pos + off < tokens.length - 1 && br > 0 && off < 128) {
+        const t = peek(off).text;
+        if (t === '[') br++;
+        else if (t === ']') br--;
+        off++;
+      }
+      if (br !== 0) return false;
+    }
+    if (is('[', off)) return false;
+    while (off < 128 && (MODIFIERS.has(peek(off).text) || is('closed', off) || is('safe', off))) off++;
+    return is('class', off) || is('struct', off) || is('interface', off) || is('enum', off) || is('record', off)
+      || is('delegate', off) || is('namespace', off)
+      || (is('extension', off) && is('(', off + 1))
+      || (is('union', off) && peek(off + 1).kind === 'ident' && (is('(', off + 2) || is('<', off + 2) || is('{', off + 2) || is(':', off + 2) || is(';', off + 2)));
+  }
+
   // Top-level CompilationUnit
   const usings: UsingDecl[] = [];
   const attributes: AttributeNode[] = [];
@@ -2694,14 +2758,16 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       members.push(parseNamespaceDecl());
       continue;
     }
-    // Check if top-level type/delegate declaration
-    const saved = pos;
-    const decl = parseTopOrNamespaceMember();
-    if (decl) {
-      members.push(decl);
-      continue;
+    // Check if top-level type/delegate declaration (bounded lookahead prevents O(N^2) backtracking on top-level statements)
+    if (looksLikeTopDecl()) {
+      const saved = pos;
+      const decl = parseTopOrNamespaceMember();
+      if (decl) {
+        members.push(decl);
+        continue;
+      }
+      pos = saved;
     }
-    pos = saved;
     topLevelStmts.push(parseStmt());
     if (pos === before) next();
   }

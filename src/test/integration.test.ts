@@ -70,6 +70,12 @@ suite('OpenCSharp VS Code integration', () => {
 
     const edits = await vscode.commands.executeCommand<vscode.WorkspaceEdit>('vscode.executeDocumentRenameProvider', doc.uri, greetPos, 'SayHello');
     assert.ok(edits && edits.size > 0, 'Rename provider should return workspace edits');
+
+    const refs = await vscode.commands.executeCommand<vscode.Location[]>('vscode.executeReferenceProvider', doc.uri, greetPos);
+    assert.ok(refs && refs.length >= 2, 'Streamed references should find declaration and call site');
+
+    const lenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', doc.uri, 100);
+    assert.ok(Array.isArray(lenses) && lenses.length > 0, 'CodeLens provider should resolve lenses');
   });
 
   test('opens native-themed OpenCSharp Settings webview', async () => {

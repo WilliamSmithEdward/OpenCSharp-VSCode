@@ -148,8 +148,20 @@ function exprKey(e: Expr): string | undefined {
   if (e.kind === 'Ident') return `id:${e.name}`;
   if (e.kind === 'Literal') return `lit:${e.litKind}:${e.raw}`;
   if (e.kind === 'Member') {
-    const o = exprKey(e.object);
-    return o ? `${o}.${e.member}` : undefined;
+    const parts: string[] = [];
+    let cur: Expr = e;
+    while (cur.kind === 'Member') {
+      parts.push(cur.member);
+      cur = cur.object;
+    }
+    const base = cur.kind === 'Ident'
+      ? `id:${cur.name}`
+      : cur.kind === 'Literal'
+        ? `lit:${cur.litKind}:${cur.raw}`
+        : undefined;
+    if (!base) return undefined;
+    parts.reverse();
+    return `${base}.${parts.join('.')}`;
   }
   return undefined;
 }

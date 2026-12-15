@@ -164,19 +164,24 @@ export function registerSolutionExplorer(workspace: Workspace): vscode.Disposabl
 
   const view = vscode.window.createTreeView('opencsharp.solution', { treeDataProvider: provider, showCollapseAll: true });
   const slnWatcher = vscode.workspace.createFileSystemWatcher('**/*.{sln,slnx}');
+  let disposed = false;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   const refresh = () => {
+    if (disposed) return;
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = undefined;
-      emitter.fire(undefined);
+      if (!disposed) emitter.fire(undefined);
     }, 150);
   };
 
   return [
+    new vscode.Disposable(() => {
+      disposed = true;
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = undefined; }
+    }),
     view,
     emitter,
-    new vscode.Disposable(() => { if (refreshTimer) clearTimeout(refreshTimer); }),
     slnWatcher,
     slnWatcher.onDidChange(refresh),
     slnWatcher.onDidCreate(refresh),

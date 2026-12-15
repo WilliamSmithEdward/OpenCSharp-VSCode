@@ -47,12 +47,18 @@ function splitBaseArgs(raw: string): string[] {
   return out;
 }
 
+const MAX_SUB_TYPE_LEN = 512;
+
 function subTypeParams(raw: string | undefined, typeParams: readonly string[] | undefined, typeArgs: readonly string[]): string | undefined {
   if (!raw || !typeParams?.length || !typeArgs.length) return raw;
+  if (raw.length > MAX_SUB_TYPE_LEN) return raw;
   const map = new Map<string, string>();
   const n = Math.min(typeParams.length, typeArgs.length);
-  for (let i = 0; i < n; i++) map.set(typeParams[i], typeArgs[i]);
-  return raw.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (id) => map.get(id) ?? id);
+  for (let i = 0; i < n; i++) {
+    if (typeArgs[i].length <= MAX_SUB_TYPE_LEN) map.set(typeParams[i], typeArgs[i]);
+  }
+  const out = raw.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (id) => map.get(id) ?? id);
+  return out.length <= MAX_SUB_TYPE_LEN ? out : raw;
 }
 
 export function organizeUsings(doc: Doc, unusedTargets?: ReadonlySet<string>): TextEdit[] {

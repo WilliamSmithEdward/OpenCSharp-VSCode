@@ -177,11 +177,17 @@ function escapeSnippet(text: string): string {
 /** Extracts inline member name/type pairs from a tuple `(int Id, string Name)` or anonymous type `{ Id: int, Name: string }`. */
 function dottedNameOf(expr: Expr): string | undefined {
   if (expr.kind === 'Ident') return expr.name;
-  if (expr.kind === 'Member' && !expr.nullConditional) {
-    const left = dottedNameOf(expr.object);
-    return left ? `${left}.${expr.member}` : undefined;
+  if (expr.kind !== 'Member' || expr.nullConditional) return undefined;
+  const parts: string[] = [];
+  let cur: Expr = expr;
+  while (cur.kind === 'Member' && !cur.nullConditional) {
+    parts.push(cur.member);
+    cur = cur.object;
   }
-  return undefined;
+  if (cur.kind !== 'Ident') return undefined;
+  parts.push(cur.name);
+  parts.reverse();
+  return parts.join('.');
 }
 
 function inlineMembersOf(typeStr: string): { name: string; type: string }[] | undefined {
@@ -236,14 +242,18 @@ function splitGenericArgs(typeStr: string): { base: string; args: string[] } {
   return { base, args };
 }
 
+const MAX_TYPE_LEN = 512;
+
 function substituteType(typeStr: string | undefined, typeParams: readonly string[] | undefined, typeArgs: readonly string[]): string | undefined {
   if (!typeStr || !typeParams || typeParams.length === 0 || typeArgs.length === 0) return typeStr;
+  if (typeStr.length > MAX_TYPE_LEN) return typeStr;
   const map = new Map<string, string>();
   const n = Math.min(typeParams.length, typeArgs.length);
   for (let i = 0; i < n; i++) {
-    map.set(typeParams[i], typeArgs[i]);
+    if (typeArgs[i].length <= MAX_TYPE_LEN) map.set(typeParams[i], typeArgs[i]);
   }
-  return typeStr.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (id) => map.get(id) ?? id);
+  const out = typeStr.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (id) => map.get(id) ?? id);
+  return out.length <= MAX_TYPE_LEN ? out : typeStr;
 }
 
 function unwrapTaskType(typeStr: string | undefined): string | undefined {
@@ -887,7 +897,16 @@ export class Service {
   }
 
   /** Infers the C# type string of an expression without guessing on unknowns. */
-  inferExprType(doc: Doc, expr: Expr, locals: Map<string, LocalBinding>, enclosingType?: TypeDecl, ns?: string): string | undefined {
+  inferExprType(doc: Doc, expr: Expr, locals: Map<string, LocalBinding>, enclosingType?: TypeDecl, ns?: string, depth = 0): string | undefined {
+    if (depth > 64) return undefined;
+    const BOOL_OPS = new Set(['==', '!=', '<', '>', '<=', '>=', '&&', '||']);
+    // Unwrap deep left-leaning binary arithmetic/concatenation chains iteratively so 10,000-term expressions never overflow stack
+    while (expr.kind === 'Binary') {
+      if (BOOL_OPS.has(expr.op)) return 'bool';
+      if (expr.op === '??') break;
+      expr = expr.left;
+    }
+    const nextDepth = depth + 1;
     switch (expr.kind) {
       case 'Literal':
         if (expr.litKind === 'string') return 'string';
@@ -904,20 +923,20 @@ export class Service {
         if (expr.initializer && expr.initializer.length > 0) {
           // Implicitly typed array: `new[] { a, b }`
           if (expr.type === 'Array' || (!expr.isAnonymous && doc.src.slice(expr.start, Math.min(doc.src.length, expr.start + 16)).replace(/\s+/g, '').startsWith('new['))) {
-            const elemTy = this.inferExprType(doc, expr.initializer[0], locals, enclosingType, ns);
+            const elemTy = this.inferExprType(doc, expr.initializer[0], locals, enclosingType, ns, nextDepth);
             return elemTy ? `${elemTy}[]` : expr.type;
           }
           // Anonymous object: `new { Id = 1, Name = "Ada", ord.Title }`
           const fields: string[] = [];
           for (const init of expr.initializer) {
             if (init.kind === 'Assign' && init.left.kind === 'Ident') {
-              const ft = this.inferExprType(doc, init.right, locals, enclosingType, ns) ?? 'object';
+              const ft = this.inferExprType(doc, init.right, locals, enclosingType, ns, nextDepth) ?? 'object';
               fields.push(`${init.left.name}: ${ft}`);
             } else if (init.kind === 'Ident') {
-              const ft = this.inferExprType(doc, init, locals, enclosingType, ns) ?? 'object';
+              const ft = this.inferExprType(doc, init, locals, enclosingType, ns, nextDepth) ?? 'object';
               fields.push(`${init.name}: ${ft}`);
             } else if (init.kind === 'Member') {
-              const ft = this.inferExprType(doc, init, locals, enclosingType, ns) ?? 'object';
+              const ft = this.inferExprType(doc, init, locals, enclosingType, ns, nextDepth) ?? 'object';
               fields.push(`${init.member}: ${ft}`);
             }
           }
@@ -926,14 +945,14 @@ export class Service {
         return expr.type;
       case 'Collection': {
         if (expr.elements.length > 0) {
-          const elemTy = this.inferExprType(doc, expr.elements[0], locals, enclosingType, ns);
+          const elemTy = this.inferExprType(doc, expr.elements[0], locals, enclosingType, ns, nextDepth);
           if (elemTy) return `${elemTy}[]`;
         }
         return undefined;
       }
       case 'Tuple': {
         const parts = expr.elements.map((el, idx) => {
-          const ty = this.inferExprType(doc, el.expr, locals, enclosingType, ns) ?? 'object';
+          const ty = this.inferExprType(doc, el.expr, locals, enclosingType, ns, nextDepth) ?? 'object';
           return `${ty} ${el.name ?? `Item${idx + 1}`}`;
         });
         return `(${parts.join(', ')})`;
@@ -950,7 +969,7 @@ export class Service {
       case 'Default':
         return expr.type;
       case 'Await':
-        return unwrapTaskType(this.inferExprType(doc, expr.expr, locals, enclosingType, ns));
+        return unwrapTaskType(this.inferExprType(doc, expr.expr, locals, enclosingType, ns, nextDepth));
       case 'Ident': {
         if (expr.name === 'this' && enclosingType) return this.resolveEnclosingType(doc, enclosingType, ns)?.fqn ?? enclosingType.name;
         if (expr.name === 'base' && enclosingType?.bases[0]) return enclosingType.bases[0].name;
@@ -972,7 +991,7 @@ export class Service {
         return undefined;
       }
       case 'Member': {
-        const recvType = this.inferExprType(doc, expr.object, locals, enclosingType, ns);
+        const recvType = this.inferExprType(doc, expr.object, locals, enclosingType, ns, nextDepth);
         if (recvType) {
           const inline = inlineMembersOf(recvType);
           if (inline) {
@@ -996,7 +1015,7 @@ export class Service {
       case 'Call': {
         if (expr.callee.kind === 'Member') {
           const memberName = expr.callee.member;
-          const recvType = this.inferExprType(doc, expr.callee.object, locals, enclosingType, ns);
+          const recvType = this.inferExprType(doc, expr.callee.object, locals, enclosingType, ns, nextDepth);
           if (!recvType) return undefined;
           const { typeSym, args } = this.resolveReceiverType(recvType, doc.info, ns);
           if (!typeSym) return undefined;
@@ -1021,7 +1040,7 @@ export class Service {
                   innerLocals.set(lam.params[0].name, { name: lam.params[0].name, type: lam.params[0].type ?? elem, span: lam.params[0].nameSpan, kind: 'lambdaParam' });
                 }
                 if (lam.body.kind !== 'Block') {
-                  const resTy = this.inferExprType(doc, lam.body, innerLocals, enclosingType, ns);
+                  const resTy = this.inferExprType(doc, lam.body, innerLocals, enclosingType, ns, nextDepth);
                   if (resTy) {
                     subArgs.push(mem.name === 'SelectMany' ? (elementTypeOf(resTy) ?? resTy) : resTy);
                   }
@@ -1062,7 +1081,7 @@ export class Service {
         return undefined;
       }
       case 'Index': {
-        const objTy = this.inferExprType(doc, expr.object, locals, enclosingType, ns);
+        const objTy = this.inferExprType(doc, expr.object, locals, enclosingType, ns, nextDepth);
         const direct = indexedValueTypeOf(objTy);
         if (direct) return direct;
         if (objTy) {
@@ -1077,20 +1096,18 @@ export class Service {
       case 'SwitchExpr': {
         for (const arm of expr.arms) {
           if (arm.result.kind === 'ThrowExpr') continue;
-          const ty = this.inferExprType(doc, arm.result, locals, enclosingType, ns);
+          const ty = this.inferExprType(doc, arm.result, locals, enclosingType, ns, nextDepth);
           if (ty) return ty;
         }
         return undefined;
       }
       case 'Binary':
-        if (['==', '!=', '<', '>', '<=', '>=', '&&', '||'].includes(expr.op)) return 'bool';
-        if (expr.op === '??') return this.inferExprType(doc, expr.left, locals, enclosingType, ns)?.replace(/\?$/, '');
-        return this.inferExprType(doc, expr.left, locals, enclosingType, ns);
+        return this.inferExprType(doc, expr.left, locals, enclosingType, ns, nextDepth)?.replace(/\?$/, '');
       case 'Ternary':
-        return this.inferExprType(doc, expr.whenTrue, locals, enclosingType, ns);
+        return this.inferExprType(doc, expr.whenTrue, locals, enclosingType, ns, nextDepth);
       case 'Unary':
-        if (expr.op === '!') return expr.prefix ? 'bool' : this.inferExprType(doc, expr.operand, locals, enclosingType, ns)?.replace(/\?$/, '');
-        return this.inferExprType(doc, expr.operand, locals, enclosingType, ns);
+        if (expr.op === '!') return expr.prefix ? 'bool' : this.inferExprType(doc, expr.operand, locals, enclosingType, ns, nextDepth)?.replace(/\?$/, '');
+        return this.inferExprType(doc, expr.operand, locals, enclosingType, ns, nextDepth);
       default:
         return undefined;
     }
@@ -1854,6 +1871,81 @@ export class Service {
     return hits;
   }
 
+  /** Computes the allowed container family (base + subtype FQNs) for matching member references. */
+  allowedContainersFor(target: Sym, allowedCache?: Map<string, Set<string>>): Set<string> | undefined {
+    if (!target.container) return undefined;
+    let allowed = allowedCache?.get(target.container);
+    if (!allowed) {
+      allowed = new Set<string>([target.container]);
+      const owner = this.index.byFqnAll(target.container)[0];
+      if (owner) {
+        for (const b of this.index.lineage(owner)) allowed.add(b.fqn);
+        for (const sub of this.index.subtypesOf(owner)) allowed.add(sub.fqn);
+      }
+      allowedCache?.set(target.container, allowed);
+    }
+    return allowed;
+  }
+
+  /** Scans a single parsed `Doc` for references to `target`, enabling bounded streaming without holding all ASTs in RAM. */
+  referencesInDoc(
+    target: Sym,
+    d: Doc,
+    includeDeclaration: boolean,
+    allowedContainers?: ReadonlySet<string>,
+    seen?: Set<string>,
+    docTokenCache?: Map<Doc, Map<string, Token[]>>,
+  ): LocationHit[] {
+    const isTypeTarget = target.kind === 'class' || target.kind === 'struct' || target.kind === 'record'
+      || target.kind === 'interface' || target.kind === 'enum' || target.kind === 'delegate';
+    let tokensToScan: readonly Token[];
+    let prefiltered = false;
+    if (docTokenCache) {
+      let tokMap = docTokenCache.get(d);
+      if (!tokMap) {
+        tokMap = new Map<string, Token[]>();
+        for (const tok of d.tokens) {
+          if (tok.kind === 'ident') {
+            let bucket = tokMap.get(tok.text);
+            if (!bucket) {
+              bucket = [];
+              tokMap.set(tok.text, bucket);
+            }
+            bucket.push(tok);
+          }
+        }
+        docTokenCache.set(d, tokMap);
+      }
+      const bucket = tokMap.get(target.name);
+      if (!bucket) return [];
+      tokensToScan = bucket;
+      prefiltered = true;
+    } else {
+      tokensToScan = d.tokens;
+    }
+    const hits: LocationHit[] = [];
+    for (const tok of tokensToScan) {
+      if (prefiltered || (tok.kind === 'ident' && tok.text === target.name)) {
+        if (!includeDeclaration && d.uri === target.uri && tok.start === target.nameSpan.start) continue;
+        const resolved = this.resolve(d, tok.start);
+        if (resolved?.local) continue;
+        if (resolved?.sym && resolved.sym.fqn !== target.fqn) {
+          const isMatchingCtor = isTypeTarget && resolved.sym.kind === 'constructor' && resolved.sym.container === target.fqn;
+          if (!isMatchingCtor && (!target.container || !resolved.sym.container || !allowedContainers?.has(resolved.sym.container))) {
+            continue;
+          }
+        }
+        const key = `${d.uri}:${tok.start}`;
+        if (seen) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        hits.push({ uri: d.uri, span: { start: tok.start, end: tok.end } });
+      }
+    }
+    return hits;
+  }
+
   private referencesForSym(
     target: Sym,
     candidateDocs: (name: string) => Doc[],
@@ -1861,72 +1953,35 @@ export class Service {
     docTokenCache?: Map<Doc, Map<string, Token[]>>,
     allowedCache?: Map<string, Set<string>>,
   ): LocationHit[] {
-    // Build allowed container family so interface/override members match while unrelated types/locals are excluded
-    let allowedContainers: Set<string> | undefined;
-    const isTypeTarget = target.kind === 'class' || target.kind === 'struct' || target.kind === 'record'
-      || target.kind === 'interface' || target.kind === 'enum' || target.kind === 'delegate';
-    if (target.container) {
-      allowedContainers = allowedCache?.get(target.container);
-      if (!allowedContainers) {
-        allowedContainers = new Set<string>([target.container]);
-        const owner = this.index.byFqnAll(target.container)[0];
-        if (owner) {
-          for (const b of this.index.lineage(owner)) allowedContainers.add(b.fqn);
-          for (const sub of this.index.subtypesOf(owner)) allowedContainers.add(sub.fqn);
-        }
-        allowedCache?.set(target.container, allowedContainers);
-      }
-    }
+    const allowedContainers = this.allowedContainersFor(target, allowedCache);
     const hits: LocationHit[] = [];
     const seen = new Set<string>();
-
     for (const d of candidateDocs(target.name)) {
-      let tokensToScan: readonly Token[];
-      let prefiltered = false;
-      if (docTokenCache) {
-        let tokMap = docTokenCache.get(d);
-        if (!tokMap) {
-          tokMap = new Map<string, Token[]>();
-          for (const tok of d.tokens) {
-            if (tok.kind === 'ident') {
-              let bucket = tokMap.get(tok.text);
-              if (!bucket) {
-                bucket = [];
-                tokMap.set(tok.text, bucket);
-              }
-              bucket.push(tok);
-            }
-          }
-          docTokenCache.set(d, tokMap);
-        }
-        const bucket = tokMap.get(target.name);
-        if (!bucket) continue;
-        tokensToScan = bucket;
-        prefiltered = true;
-      } else {
-        tokensToScan = d.tokens;
-      }
-      for (const tok of tokensToScan) {
-        if (prefiltered || (tok.kind === 'ident' && tok.text === target.name)) {
-          if (!includeDeclaration && d.uri === target.uri && tok.start === target.nameSpan.start) continue;
-          // Exclude tokens that positively resolve to a local variable or an unrelated symbol
-          const resolved = this.resolve(d, tok.start);
-          if (resolved?.local) continue;
-          if (resolved?.sym && resolved.sym.fqn !== target.fqn) {
-            const isMatchingCtor = isTypeTarget && resolved.sym.kind === 'constructor' && resolved.sym.container === target.fqn;
-            if (!isMatchingCtor && (!target.container || !resolved.sym.container || !allowedContainers?.has(resolved.sym.container))) {
-              continue;
-            }
-          }
-          const key = `${d.uri}:${tok.start}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            hits.push({ uri: d.uri, span: { start: tok.start, end: tok.end } });
-          }
-        }
+      for (const h of this.referencesInDoc(target, d, includeDeclaration, allowedContainers, seen, docTokenCache)) {
+        hits.push(h);
       }
     }
     return hits;
+  }
+
+  /** Resolves the rename target (local or workspace symbol) and validates `newName` before streaming candidates. */
+  prepareRenameTarget(
+    doc: Doc,
+    offset: number,
+    newName: string,
+  ): { kind: 'local'; hits: LocationHit[] } | { kind: 'sym'; sym: Sym; allowedContainers?: Set<string> } | undefined {
+    if (!/^@?[A-Za-z_][A-Za-z0-9_]*$/.test(newName) || (!newName.startsWith('@') && KEYWORDS.has(newName))) return undefined;
+    const res = this.resolve(doc, offset);
+    if (!res) return undefined;
+    if (res.sym && this.index.files.get(res.sym.uri)?.isStub) return undefined;
+    if (res.local) {
+      return { kind: 'local', hits: this.highlights(doc, offset).map((h) => ({ uri: doc.uri, span: h.span })) };
+    }
+    if (!res.sym) return undefined;
+    const target = res.sym.kind === 'constructor' && res.sym.container
+      ? (this.index.byFqnAll(res.sym.container)[0] ?? res.sym)
+      : res.sym;
+    return { kind: 'sym', sym: target, allowedContainers: this.allowedContainersFor(target) };
   }
 
   references(doc: Doc, offset: number, candidateDocs: (name: string) => Doc[], includeDeclaration = true): LocationHit[] {

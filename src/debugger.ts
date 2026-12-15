@@ -13,7 +13,7 @@ import * as vscode from 'vscode';
 import { walk } from './core/ast';
 import type { CsProjInfo } from './core/csproj';
 import {
-  activeFolder, dotnetEnvFor, dotnetExecutable, ensureDotnetSdk, prepareLooseFileRun, resolveRunnableProject, saveDirtyCSharpFiles,
+  activeFolder, dotnetEnvFor, dotnetExecutable, ensureDotnetSdk, killProcessTree, prepareLooseFileRun, resolveRunnableProject, saveDirtyCSharpFiles,
 } from './launchpad';
 import { SELECTOR } from './providers';
 import { rangeOf, type Workspace } from './workspace';
@@ -43,12 +43,17 @@ class DotnetDebugSession implements vscode.DebugAdapter {
   private seq = 1;
   private child?: ChildProcess;
   private hasBreakpoints = false;
+  private disposed = false;
+  private readonly outBuf: { stdout: string; stderr: string } = { stdout: '', stderr: '' };
+  private flushTimer?: ReturnType<typeof setTimeout>;
 
   private sendEvent(event: string, body?: Record<string, unknown>): void {
+    if (this.disposed) return;
     this.emitter.fire({ seq: this.seq++, type: 'event', event, body });
   }
 
   private sendResponse(req: DapRequest, body?: Record<string, unknown>, success = true, message?: string): void {
+    if (this.disposed) return;
     this.emitter.fire({
       seq: this.seq++,
       type: 'response',
@@ -58,6 +63,43 @@ class DotnetDebugSession implements vscode.DebugAdapter {
       message,
       body,
     });
+  }
+
+  private flushOutput(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (this.outBuf.stdout) {
+      const text = this.outBuf.stdout;
+      this.outBuf.stdout = '';
+      this.sendEvent('output', { category: 'stdout', output: text });
+    }
+    if (this.outBuf.stderr) {
+      const text = this.outBuf.stderr;
+      this.outBuf.stderr = '';
+      this.sendEvent('output', { category: 'stderr', output: text });
+    }
+  }
+
+  private queueOutput(category: 'stdout' | 'stderr', text: string): void {
+    if (this.disposed || !text) return;
+    this.outBuf[category] += text;
+    if (this.outBuf[category].length >= 32_768) {
+      this.flushOutput();
+    } else if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => this.flushOutput(), 16);
+    }
+  }
+
+  private cleanupChild(): void {
+    const c = this.child;
+    this.child = undefined;
+    if (!c) return;
+    c.stdout?.removeAllListeners();
+    c.stderr?.removeAllListeners();
+    c.removeAllListeners();
+    killProcessTree(c);
   }
 
   handleMessage(message: vscode.DebugProtocolMessage): void {
@@ -107,10 +149,8 @@ class DotnetDebugSession implements vscode.DebugAdapter {
         break;
       case 'disconnect':
       case 'terminate':
-        if (this.child && !this.child.killed) {
-          this.child.kill();
-        }
-        this.child = undefined;
+        this.flushOutput();
+        this.cleanupChild();
         this.sendResponse(req);
         break;
       default:
@@ -120,6 +160,7 @@ class DotnetDebugSession implements vscode.DebugAdapter {
   }
 
   private startLaunch(req: DapRequest, cfg: LaunchConfig): void {
+    this.cleanupChild();
     const folder = activeFolder();
     const cwd = cfg.cwd || folder?.uri.fsPath || process.cwd();
     const dotnet = dotnetExecutable(folder?.uri);
@@ -135,21 +176,29 @@ class DotnetDebugSession implements vscode.DebugAdapter {
       });
     }
     const extraEnv = dotnetEnvFor(dotnet);
-    this.child = spawn(dotnet, args, {
+    const child = spawn(dotnet, args, {
       cwd,
+      detached: process.platform !== 'win32',
       env: { ...process.env, ...(extraEnv ?? {}), ...(cfg.env ?? {}) },
     });
-    this.child.stdout?.on('data', (chunk: Buffer) => {
-      this.sendEvent('output', { category: 'stdout', output: chunk.toString('utf8') });
+    this.child = child;
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (this.child === child) this.queueOutput('stdout', chunk.toString('utf8'));
     });
-    this.child.stderr?.on('data', (chunk: Buffer) => {
-      this.sendEvent('output', { category: 'stderr', output: chunk.toString('utf8') });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (this.child === child) this.queueOutput('stderr', chunk.toString('utf8'));
     });
-    this.child.on('exit', (code) => {
+    child.on('exit', (code) => {
+      if (this.child !== child) return;
+      this.flushOutput();
+      this.child = undefined;
       this.sendEvent('exited', { exitCode: code ?? 0 });
       this.sendEvent('terminated');
     });
-    this.child.on('error', (err) => {
+    child.on('error', (err) => {
+      if (this.child !== child) return;
+      this.flushOutput();
+      this.child = undefined;
       this.sendEvent('output', { category: 'stderr', output: `Failed to launch: ${err.message}\n` });
       this.sendEvent('terminated');
     });
@@ -157,10 +206,14 @@ class DotnetDebugSession implements vscode.DebugAdapter {
   }
 
   dispose(): void {
-    if (this.child && !this.child.killed) {
-      this.child.kill();
+    this.disposed = true;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
     }
-    this.child = undefined;
+    this.outBuf.stdout = '';
+    this.outBuf.stderr = '';
+    this.cleanupChild();
     this.emitter.dispose();
   }
 }
@@ -183,19 +236,27 @@ function findExternalDebugger(uri?: vscode.Uri): string | undefined {
   return (configured && existsSync(configured)) ? configured : findNetCoreDbg();
 }
 
-function buildProjectForDebug(dotnet: string, projectPath: string, cwd: string, label: string): Promise<{ ok: boolean; output: string }> {
+function buildProjectForDebug(
+  dotnet: string,
+  projectPath: string,
+  cwd: string,
+  label: string,
+  activeBuilds: Set<ChildProcess>,
+): Promise<{ ok: boolean; output: string }> {
   const extraEnv = dotnetEnvFor(dotnet);
   return Promise.resolve(vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t('Building {0} for debugging...', label) },
     () => new Promise<{ ok: boolean; output: string }>((resolve) => {
-      execFile(
+      const child = execFile(
         dotnet,
         ['build', projectPath, '-c', 'Debug', '--nologo'],
         { cwd, timeout: 120000, maxBuffer: 8 * 1024 * 1024, env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
         (err, stdout, stderr) => {
+          activeBuilds.delete(child);
           resolve({ ok: !err, output: `${stdout ?? ''}\n${stderr ?? ''}`.trim() });
         },
       );
+      activeBuilds.add(child);
     }),
   ));
 }
@@ -226,6 +287,7 @@ function locateBuiltDll(projDir: string, asmName: string, tfms: readonly string[
 }
 
 export function registerDebugger(workspace?: Workspace): vscode.Disposable[] {
+  const activeBuilds = new Set<ChildProcess>();
   const factory = vscode.debug.registerDebugAdapterDescriptorFactory('opencsharp', {
     createDebugAdapterDescriptor(session) {
       const cfg = session.configuration as LaunchConfig;
@@ -283,7 +345,7 @@ export function registerDebugger(workspace?: Workspace): vscode.Disposable[] {
         if (prepared.projectPath) {
           cfg.project = prepared.projectPath;
           if (dbgBin) {
-            const built = await buildProjectForDebug(dotnet, prepared.projectPath, prepared.cwd, basename(targetDoc.uri.fsPath || 'Script.cs'));
+            const built = await buildProjectForDebug(dotnet, prepared.projectPath, prepared.cwd, basename(targetDoc.uri.fsPath || 'Script.cs'), activeBuilds);
             if (!built.ok) {
               void vscode.window.showErrorMessage(vscode.l10n.t('Build failed before debugging. Check the Problems view or terminal output.'));
               return undefined;
@@ -318,7 +380,7 @@ export function registerDebugger(workspace?: Workspace): vscode.Disposable[] {
         cfg.project = csprojPath;
         // Zero-config breakpoint debugging: if netcoredbg is installed, build Debug and pass the compiled DLL automatically
         if (dbgBin) {
-          const built = await buildProjectForDebug(dotnet, csprojPath, targetProj.dir, targetProj.proj.name);
+          const built = await buildProjectForDebug(dotnet, csprojPath, targetProj.dir, targetProj.proj.name, activeBuilds);
           if (!built.ok) {
             void vscode.window.showErrorMessage(vscode.l10n.t('Build failed for {0}. Fix compiler errors and try again.', targetProj.proj.name));
             return undefined;
@@ -390,5 +452,14 @@ export function registerDebugger(workspace?: Workspace): vscode.Disposable[] {
     });
   });
 
-  return [factory, provider, inlineValues, cmd];
+  return [
+    factory,
+    provider,
+    inlineValues,
+    cmd,
+    new vscode.Disposable(() => {
+      for (const c of activeBuilds) killProcessTree(c);
+      activeBuilds.clear();
+    }),
+  ];
 }

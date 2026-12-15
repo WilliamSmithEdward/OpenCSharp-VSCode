@@ -1,9 +1,9 @@
 /**
  * OpenCSharp Launchpad sidebar view and .NET SDK / project action commands.
  */
-import { execFile } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import * as vscode from 'vscode';
@@ -312,7 +312,37 @@ export async function resolveRunnableProject(
   return undefined;
 }
 
+/** Terminates a child process and its descendant process tree cleanly without leaving orphaned .NET/testhost processes. */
+export function killProcessTree(child: ChildProcess | undefined): void {
+  if (!child || child.killed || child.exitCode !== null) return;
+  const pid = child.pid;
+  if (pid && process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      killer.on('error', () => { /* fallback below */ });
+    } catch { /* fallback below */ }
+  } else if (pid) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+      return;
+    } catch { /* process may not be group leader; fall through to direct kill */ }
+  }
+  try {
+    child.kill();
+  } catch { /* already exited */ }
+}
+
 const looseRunDirs = new Map<string, string>();
+
+/** Removes all ephemeral loose-file run directories created during this session. */
+export function cleanupLooseRunDirs(): void {
+  for (const dir of looseRunDirs.values()) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch { /* best-effort temp cleanup */ }
+  }
+  looseRunDirs.clear();
+}
 
 async function ensureLooseRunDir(key: string): Promise<string> {
   const existing = looseRunDirs.get(key);
@@ -382,22 +412,28 @@ async function runDotnetTask(name: string, args: string[], folder?: vscode.Works
 }
 
 export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputChannel): vscode.Disposable[] {
+  let disposed = false;
+  let sdkRefreshSeq = 0;
   let sdkVersion: string | undefined;
   let activeExe = 'dotnet';
   let installedSdks: DiscoveredSdk[] = [];
   const emitter = new vscode.EventEmitter<TreeRow | undefined>();
 
   const refreshSdk = async (): Promise<void> => {
+    if (disposed) return;
+    const seq = ++sdkRefreshSeq;
     const folder = activeFolder();
-    activeExe = dotnetExecutable(folder?.uri);
+    const exe = dotnetExecutable(folder?.uri);
     const [ver, all] = await Promise.all([
-      detectDotnetVersion(activeExe, folder?.uri.fsPath),
+      detectDotnetVersion(exe, folder?.uri.fsPath),
       discoverDotnetSdks(folder?.uri),
     ]);
+    if (disposed || seq !== sdkRefreshSeq) return;
+    activeExe = exe;
     sdkVersion = ver;
     installedSdks = all;
     await vscode.commands.executeCommand('setContext', 'opencsharp.dotnetFound', sdkVersion !== undefined);
-    emitter.fire(undefined);
+    if (!disposed) emitter.fire(undefined);
   };
   void refreshSdk();
 
@@ -790,7 +826,21 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     vscode.commands.registerCommand('opencsharp.restorePackages', (arg?: unknown) => void runDotnetTask('Restore Packages', ['restore'], undefined, defaultProjectDir(workspace, arg))),
     vscode.commands.registerCommand('opencsharp.cleanProject', (arg?: unknown) => void runDotnetTask('Clean Project', ['clean'], undefined, defaultProjectDir(workspace, arg))),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('opencsharp.dotnet.executable')) void refreshSdk();
+      if (!disposed && e.affectsConfiguration('opencsharp.dotnet.executable')) void refreshSdk();
+    }),
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      if (doc.uri.scheme === 'file') return;
+      const key = doc.uri.toString();
+      const dir = looseRunDirs.get(key);
+      if (dir) {
+        looseRunDirs.delete(key);
+        void rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }),
+    new vscode.Disposable(() => {
+      disposed = true;
+      sdkRefreshSeq++;
+      cleanupLooseRunDirs();
     }),
   ];
 }

@@ -108,14 +108,14 @@ export function clrNameOf(typeName: string): string {
  * Detaches a V8 SlicedString so `Index` never pins multi-MB source buffers in heap.
  * Strings shorter than V8's SlicedString minimum (13 chars) are returned as-is.
  */
-function detach(s: string): string {
+export function detach(s: string): string {
   if (s.length < 13) return s;
-  let out = '';
-  for (let i = 0; i < s.length; i += 8) out += s.slice(i, i + 8);
-  return out;
+  const parts: string[] = [];
+  for (let i = 0; i < s.length; i += 8) parts.push(s.slice(i, i + 8));
+  return parts.join('');
 }
 
-function detachOpt(s: string | undefined): string | undefined {
+export function detachOpt(s: string | undefined): string | undefined {
   return s !== undefined ? detach(s) : undefined;
 }
 
@@ -123,7 +123,7 @@ function spanOf(s: Span): Span {
   return { start: s.start, end: s.end };
 }
 
-function detachDoc(doc: XmlDoc | undefined): XmlDoc | undefined {
+export function detachDoc(doc: XmlDoc | undefined): XmlDoc | undefined {
   if (!doc) return undefined;
   if (doc.summary) doc.summary = detach(doc.summary);
   if (doc.value) doc.value = detach(doc.value);

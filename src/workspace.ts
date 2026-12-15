@@ -3,16 +3,16 @@
  * `.csproj` project files, and open unsaved editors.
  */
 import { existsSync } from 'node:fs';
-import { open, readdir, readFile } from 'node:fs/promises';
+import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { Span } from './core/ast';
 import {
-  definesForTfm, implicitGlobalUsings, inferCSharpVersion, isRunnableProject, mergeBuildProps, parseBuildProps, parseCsProj,
+  definesForTfm, inferCSharpVersion, isRunnableProject, mergeBuildProps, parseBuildProps, parseCsProj,
   type BuildProps, type CsProjInfo,
 } from './core/csproj';
-import { globToRegExp, matchesAny } from './core/glob';
+import { compileGlob, matchesAny, type GlobMatcher } from './core/glob';
 import { Index } from './core/index';
 import { parseNugetXml } from './core/nuget';
 import { openDoc, Service, type Doc } from './core/service';
@@ -21,8 +21,30 @@ import { mayMention, wordFilter } from './core/words';
 
 const BATCH = 64;
 const FOLDER_SETTLE_MS = 1000;
+const MAX_OPEN_DOC_BYTES = 2_500_000;
+const MAX_PROJECT_BYTES = 2_000_000;
+const MAX_NUGET_XML_BYTES = 4_000_000;
+const MAX_NUGET_XML_FILES = 48;
+const MAX_WATCH_BURST = 500;
 const utf8Decoder = new TextDecoder('utf-8');
 const utf16LeDecoder = new TextDecoder('utf-16le');
+
+/**
+ * Reads a file via a single open file descriptor (`open` -> `fh.stat` -> `fh.readFile`)
+ * to avoid TOCTOU races and cap memory usage at `maxBytes`. Returns `undefined` if oversized.
+ */
+export async function readFileBounded(fsPath: string, maxBytes: number): Promise<Buffer | undefined> {
+  const fh = await open(fsPath, 'r');
+  try {
+    const st = await fh.stat();
+    if (st.size > maxBytes) return undefined;
+    const buf = await fh.readFile();
+    if (buf.byteLength > maxBytes) return undefined;
+    return buf;
+  } finally {
+    await fh.close();
+  }
+}
 
 /** Decodes raw file bytes handling UTF-16 LE/BE BOMs and UTF-8 BOM cleanly. */
 export function decodeSource(buf: Uint8Array): string {
@@ -107,12 +129,18 @@ export class Workspace implements vscode.Disposable {
   activeTfm?: string;
   startupProjectUri?: string;
 
+  private disposed = false;
+  private readSeq = 0;
+  private scanSeq = 0;
   private readonly open = new Map<string, { version: number; doc: Doc }>();
   private readonly stale = new Set<vscode.TextDocument>();
   private readonly stubs = new Set<string>();
+  private readonly nugetStubs = new Set<string>();
+  private readonly nugetByPkg = new Map<string, Set<string>>();
+  private readonly inflightNuget = new Set<string>();
   private readonly words = new Map<string, Uint32Array>();
   private readonly reads = new Map<string, number>();
-  private readonly excludes = new Map<string, RegExp[]>();
+  private readonly excludes = new Map<string, GlobMatcher[]>();
   private readonly propsFiles = new Map<string, { dir: string; props: BuildProps }>();
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
@@ -126,30 +154,39 @@ export class Workspace implements vscode.Disposable {
     private readonly workspaceState?: vscode.Memento,
   ) {
     this.startupProjectUri = workspaceState?.get<string>('opencsharp.startupProject');
+    const fireChanged = (): void => {
+      if (!this.disposed) this.changed.fire();
+    };
     const watcher = vscode.workspace.createFileSystemWatcher('**/*.cs');
     const fromDisk = (uri: vscode.Uri): void => {
+      if (this.disposed) return;
       if (!this.open.has(uri.toString()) && this.isIndexable(uri) && !this.excluded(uri)) {
-        void this.indexFile(uri, this.maxFileSize(uri)).then(() => this.changed.fire());
+        void this.indexFile(uri, this.maxFileSize(uri)).then(fireChanged);
       }
     };
 
     const projWatcher = vscode.workspace.createFileSystemWatcher('**/*.csproj');
     const onProj = (uri: vscode.Uri): void => {
-      void this.indexProject(uri).then(() => this.changed.fire());
+      if (this.disposed) return;
+      void this.indexProject(uri).then(fireChanged);
     };
 
     const propsWatcher = vscode.workspace.createFileSystemWatcher('**/Directory.{Build,Packages}.props');
     const onProps = (uri: vscode.Uri): void => {
+      if (this.disposed) return;
       void this.indexPropsFile(uri).then(async () => {
+        if (this.disposed) return;
         const projUris = await vscode.workspace.findFiles('**/*.csproj', this.excludeGlob());
+        if (this.disposed) return;
         await Promise.all(projUris.map((u) => this.indexProject(u)));
-        this.changed.fire();
+        fireChanged();
       });
     };
 
     const deleted = new Set<string>();
     const created = new Set<string>();
     let settle: ReturnType<typeof setTimeout> | undefined;
+    let burstRescan = false;
     const within = (folders: Set<string>, uri: string): boolean => {
       for (let slash = uri.lastIndexOf('/'); slash > 0; slash = uri.lastIndexOf('/', slash - 1)) {
         if (folders.has(uri.slice(0, slash))) return true;
@@ -158,6 +195,14 @@ export class Workspace implements vscode.Disposable {
     };
 
     const settled = async (): Promise<void> => {
+      if (this.disposed) return;
+      if (burstRescan) {
+        burstRescan = false;
+        deleted.clear();
+        created.clear();
+        await this.scan();
+        return;
+      }
       let dirty = false;
       const gone = new Set(deleted);
       deleted.clear();
@@ -170,27 +215,35 @@ export class Workspace implements vscode.Disposable {
       const uris = new Set(created);
       created.clear();
       for (const uri of [...uris].filter((t) => !within(uris, t)).map((t) => vscode.Uri.parse(t))) {
+        if (this.disposed) return;
         const st = await Promise.resolve(vscode.workspace.fs.stat(uri)).catch(() => undefined);
+        if (this.disposed) return;
         if (st && st.type & vscode.FileType.Directory) {
           const maxSize = this.maxFileSize(uri);
           const files = (await vscode.workspace.findFiles(new vscode.RelativePattern(uri, '**/*.cs'), this.excludeGlob()))
             .filter((file) => !this.open.has(file.toString()));
           for (let i = 0; i < files.length; i += BATCH) {
+            if (this.disposed) return;
             await Promise.all(files.slice(i, i + BATCH).map((f) => this.indexFile(f, maxSize)));
           }
           if (files.length > 0) dirty = true;
         }
       }
-      if (dirty) this.changed.fire();
+      if (dirty) fireChanged();
     };
     const scheduleSettle = (): void => {
+      if (this.disposed) return;
       if (settle) clearTimeout(settle);
-      settle = setTimeout(() => void settled(), FOLDER_SETTLE_MS);
+      settle = setTimeout(() => {
+        settle = undefined;
+        void settled();
+      }, FOLDER_SETTLE_MS);
     };
 
-    const folderWatcher = vscode.workspace.createFileSystemWatcher('**/*');
+    // Ignore file-change events on `**/*` so VS Code's native watcher does not ship IPC traffic for every write in the repo
+    const folderWatcher = vscode.workspace.createFileSystemWatcher('**/*', false, true, false);
     this.disposables.push(
-      new vscode.Disposable(() => { if (settle) clearTimeout(settle); }),
+      new vscode.Disposable(() => { if (settle) { clearTimeout(settle); settle = undefined; } }),
       watcher,
       projWatcher,
       propsWatcher,
@@ -200,38 +253,51 @@ export class Workspace implements vscode.Disposable {
       watcher.onDidDelete((uri) => {
         if (!this.open.has(uri.toString())) {
           this.forget(uri.toString());
-          this.changed.fire();
+          fireChanged();
         }
       }),
       projWatcher.onDidChange(onProj),
       projWatcher.onDidCreate(onProj),
       projWatcher.onDidDelete((uri) => {
         this.index.deleteProject(uri.toString());
-        this.changed.fire();
+        this.pruneNugetStubs();
+        fireChanged();
       }),
       propsWatcher.onDidChange(onProps),
       propsWatcher.onDidCreate(onProps),
       propsWatcher.onDidDelete((uri) => {
+        if (this.disposed) return;
         this.propsFiles.delete(uri.toString());
         void vscode.workspace.findFiles('**/*.csproj', this.excludeGlob()).then(async (uris) => {
+          if (this.disposed) return;
           await Promise.all(uris.map((u) => this.indexProject(u)));
-          this.changed.fire();
+          fireChanged();
         });
       }),
       folderWatcher.onDidCreate((uri) => {
-        if (!uri.path.endsWith('.cs') && !this.excluded(uri)) {
+        if (this.disposed || uri.path.endsWith('.cs') || this.excluded(uri)) return;
+        if (created.size + deleted.size >= MAX_WATCH_BURST) {
+          burstRescan = true;
+          created.clear();
+          deleted.clear();
+        } else if (!burstRescan) {
           created.add(uri.toString());
-          scheduleSettle();
         }
+        scheduleSettle();
       }),
       folderWatcher.onDidDelete((uri) => {
-        if (!uri.path.endsWith('.cs') && !this.excluded(uri)) {
+        if (this.disposed || uri.path.endsWith('.cs') || this.excluded(uri)) return;
+        if (created.size + deleted.size >= MAX_WATCH_BURST) {
+          burstRescan = true;
+          created.clear();
+          deleted.clear();
+        } else if (!burstRescan) {
           deleted.add(uri.toString());
-          scheduleSettle();
         }
+        scheduleSettle();
       }),
       vscode.workspace.onDidChangeTextDocument((e) => {
-        if (e.document.languageId === 'csharp') {
+        if (!this.disposed && e.document.languageId === 'csharp') {
           this.stale.add(e.document);
         }
       }),
@@ -239,12 +305,16 @@ export class Workspace implements vscode.Disposable {
         const key = document.uri.toString();
         this.open.delete(key);
         this.stale.delete(document);
+        if (this.disposed) return;
         if (document.languageId === 'csharp' && document.uri.scheme === 'file' && !this.excluded(document.uri)) {
-          void this.indexFile(document.uri, this.maxFileSize(document.uri)).then(() => this.changed.fire());
+          void this.indexFile(document.uri, this.maxFileSize(document.uri)).then(fireChanged);
+        } else if (this.index.files.has(key) || this.words.has(key)) {
+          this.forget(key);
+          fireChanged();
         }
       }),
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('opencsharp.index')) {
+        if (!this.disposed && e.affectsConfiguration('opencsharp.index')) {
           this.excludes.clear();
           void this.scan();
         }
@@ -253,7 +323,20 @@ export class Workspace implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.scanSeq++;
     for (const d of this.disposables) d.dispose();
+    this.open.clear();
+    this.stale.clear();
+    this.stubs.clear();
+    this.nugetStubs.clear();
+    this.nugetByPkg.clear();
+    this.inflightNuget.clear();
+    this.words.clear();
+    this.reads.clear();
+    this.excludes.clear();
+    this.propsFiles.clear();
+    this.index.clear();
   }
 
   /** Number of indexed workspace C# files (excluding bundled BCL stubs and NuGet XML docs). */
@@ -265,24 +348,24 @@ export class Workspace implements vscode.Disposable {
     return uri.path.toLowerCase().endsWith('.cs');
   }
 
-  private maxFileSize(uri: vscode.Uri): number {
+  maxFileSize(uri: vscode.Uri): number {
     return vscode.workspace.getConfiguration('opencsharp', uri).get<number>('index.maxFileSize', 1000000);
   }
 
-  private excludePatterns(uri: vscode.Uri): RegExp[] {
+  private excludePatterns(uri: vscode.Uri): GlobMatcher[] {
     const folder = vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() ?? '';
     let list = this.excludes.get(folder);
     if (!list) {
       const globs = vscode.workspace.getConfiguration('opencsharp', uri).get<string[]>('index.exclude', [
         '**/bin/**', '**/obj/**', '**/.git/**', '**/node_modules/**', '**/.vs/**', '**/TestResults/**',
       ]);
-      list = globs.map(globToRegExp);
+      list = globs.map(compileGlob);
       this.excludes.set(folder, list);
     }
     return list;
   }
 
-  private excludeGlob(): string {
+  excludeGlob(): string {
     const globs = vscode.workspace.getConfiguration('opencsharp').get<string[]>('index.exclude', [
       '**/bin/**', '**/obj/**', '**/.git/**', '**/node_modules/**', '**/.vs/**', '**/TestResults/**',
     ]);
@@ -416,23 +499,56 @@ export class Workspace implements vscode.Disposable {
 
   private parseOpen(document: vscode.TextDocument): Doc {
     const key = document.uri.toString();
+    const src = document.getText();
+    const openLimit = Math.max(this.maxFileSize(document.uri), MAX_OPEN_DOC_BYTES);
+    if (src.length > openLimit) {
+      const empty: Doc = {
+        uri: key,
+        src,
+        ast: { kind: 'CompilationUnit', usings: [], attributes: [], members: [], topLevelStmts: [], start: 0, end: 0 },
+        tokens: [],
+        comments: [],
+        errors: [],
+        info: { uri: key, isStub: false, namespaces: [], usings: [], globalUsings: [], symbols: [], keys: [] },
+      };
+      this.open.set(key, { version: document.version, doc: empty });
+      this.forget(key);
+      return empty;
+    }
     const prev = this.index.files.get(key);
     const prevFp = prev ? declarationFingerprint(prev) : '';
-    const d = openDoc(key, document.getText(), false, this.activeDefines(document.uri));
+    const d = openDoc(key, src, false, this.activeDefines(document.uri));
     this.open.set(key, { version: document.version, doc: d });
     this.index.set(d.info);
     this.words.set(key, wordFilter(d.src));
     const nextFp = declarationFingerprint(d.info);
-    if (prevFp !== nextFp) {
+    if (prevFp !== nextFp && !this.disposed) {
       this.declChanged.fire(key);
     }
     return d;
   }
 
   private forget(key: string): void {
-    this.reads.set(key, (this.reads.get(key) ?? 0) + 1);
+    // Deleting the in-flight ticket invalidates any pending `indexFile` read without retaining keys forever
+    this.reads.delete(key);
     this.index.delete(key);
     this.words.delete(key);
+  }
+
+  private pruneNugetStubs(): void {
+    const livePkgs = new Set<string>();
+    for (const proj of this.index.projects.values()) {
+      for (const pkg of proj.packages) livePkgs.add(pkg.name.toLowerCase());
+    }
+    for (const [pkg, xmlUris] of [...this.nugetByPkg.entries()]) {
+      if (livePkgs.has(pkg)) continue;
+      this.nugetByPkg.delete(pkg);
+      for (const xmlUri of xmlUris) {
+        this.nugetStubs.delete(xmlUri);
+        this.stubs.delete(xmlUri);
+        this.index.delete(xmlUri);
+      }
+    }
   }
 
   private inheritedPropsFor(uri: vscode.Uri): BuildProps | undefined {
@@ -454,8 +570,10 @@ export class Workspace implements vscode.Disposable {
   }
 
   private async indexPropsFile(uri: vscode.Uri): Promise<void> {
+    if (this.disposed) return;
     try {
       const bytes = await vscode.workspace.fs.readFile(uri);
+      if (this.disposed || bytes.byteLength > MAX_PROJECT_BYTES) return;
       const text = decodeSource(bytes);
       const rawDir = dirname(uri.fsPath || uri.path).replace(/\\/g, '/').replace(/\/+$/, '');
       const dir = process.platform === 'win32' ? rawDir.toLowerCase() : rawDir;
@@ -466,18 +584,15 @@ export class Workspace implements vscode.Disposable {
   }
 
   private async indexProject(uri: vscode.Uri): Promise<void> {
+    if (this.disposed) return;
     try {
       const bytes = await vscode.workspace.fs.readFile(uri);
+      if (this.disposed || bytes.byteLength > MAX_PROJECT_BYTES) return;
       const text = decodeSource(bytes);
       const proj = parseCsProj(text, uri.toString(), basename(uri.fsPath || uri.path), this.inheritedPropsFor(uri));
       this.index.setProject(proj);
       if (!this.activeTfm && proj.targetFramework) {
         this.activeTfm = proj.targetFramework;
-      }
-      if (proj.implicitUsings) {
-        for (const ns of implicitGlobalUsings(proj.sdk)) {
-          this.index.addImplicitGlobalUsing(ns);
-        }
       }
       void this.indexNugetDocs(proj);
     } catch {
@@ -486,12 +601,14 @@ export class Workspace implements vscode.Disposable {
   }
 
   private async indexNugetDocs(proj: CsProjInfo): Promise<void> {
+    if (this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) return;
     const nugetRoot = process.env.NUGET_PACKAGES || join(homedir(), '.nuget', 'packages');
     if (!existsSync(nugetRoot)) return;
     let loaded = 0;
     for (const pkg of proj.packages) {
-      if (loaded >= 32) break;
-      const pkgDir = join(nugetRoot, pkg.name.toLowerCase());
+      if (this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) break;
+      const pkgLower = pkg.name.toLowerCase();
+      const pkgDir = join(nugetRoot, pkgLower);
       let ver = pkg.version?.toLowerCase();
       if (!ver) {
         if (!existsSync(pkgDir)) continue;
@@ -502,11 +619,12 @@ export class Workspace implements vscode.Disposable {
           continue;
         }
       }
-      if (!ver) continue;
+      if (!ver || this.disposed) continue;
       const libDir = join(pkgDir, ver, 'lib');
       if (!existsSync(libDir)) continue;
       try {
         const tfms = await readdir(libDir);
+        if (this.disposed) return;
         const netTfms = tfms
           .map((t) => ({ t, m: /^net(\d+)\.(\d+)/i.exec(t) }))
           .filter((x): x is { t: string; m: RegExpExecArray } => x.m !== null)
@@ -519,49 +637,57 @@ export class Workspace implements vscode.Disposable {
         const tfmDir = join(libDir, preferred);
         const entries = await readdir(tfmDir);
         for (const f of entries) {
+          if (this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) break;
           if (!f.toLowerCase().endsWith('.xml')) continue;
           const xmlPath = join(tfmDir, f);
           const xmlUri = vscode.Uri.file(xmlPath).toString();
-          if (this.stubs.has(xmlUri)) continue;
-          const xml = await readFile(xmlPath, 'utf8');
-          const info = parseNugetXml(xml, xmlUri);
-          if (info.symbols.length > 0) {
-            this.index.set(info);
-            this.stubs.add(xmlUri);
-            loaded++;
+          if (this.stubs.has(xmlUri) || this.inflightNuget.has(xmlUri)) continue;
+          this.inflightNuget.add(xmlUri);
+          try {
+            const buf = await readFileBounded(xmlPath, MAX_NUGET_XML_BYTES);
+            if (!buf || this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) continue;
+            const xml = buf.toString('utf8');
+            const info = parseNugetXml(xml, xmlUri);
+            if (info.symbols.length > 0) {
+              this.index.set(info);
+              this.stubs.add(xmlUri);
+              this.nugetStubs.add(xmlUri);
+              let pkgSet = this.nugetByPkg.get(pkgLower);
+              if (!pkgSet) {
+                pkgSet = new Set();
+                this.nugetByPkg.set(pkgLower, pkgSet);
+              }
+              pkgSet.add(xmlUri);
+              loaded++;
+            }
+          } finally {
+            this.inflightNuget.delete(xmlUri);
           }
         }
       } catch {
         // Ignore unreadable NuGet cache directory
       }
     }
-    if (loaded > 0) this.changed.fire();
+    if (loaded > 0 && !this.disposed) this.changed.fire();
   }
 
   private async indexFile(uri: vscode.Uri, maxSize: number, isStub = false): Promise<void> {
+    if (this.disposed) return;
     const key = uri.toString();
-    const ticket = (this.reads.get(key) ?? 0) + 1;
+    const ticket = ++this.readSeq;
     this.reads.set(key, ticket);
     try {
       let text: string;
       if (uri.scheme === 'file') {
-        const fh = await open(uri.fsPath, 'r');
-        let buf: Buffer;
-        try {
-          const st = await fh.stat();
-          if (st.size > maxSize) return;
-          buf = await fh.readFile();
-        } finally {
-          await fh.close();
-        }
-        if (buf.byteLength > maxSize) return;
+        const buf = await readFileBounded(uri.fsPath, maxSize);
+        if (!buf) return;
         text = decodeSource(buf);
       } else {
         const bytes = await vscode.workspace.fs.readFile(uri);
         if (bytes.byteLength > maxSize) return;
         text = decodeSource(bytes);
       }
-      if (this.reads.get(key) !== ticket) return;
+      if (this.disposed || this.reads.get(key) !== ticket) return;
       if (!isStub && this.open.has(key)) return;
       const d = openDoc(key, text, isStub, isStub ? undefined : this.activeDefines(uri));
       this.index.set(d.info);
@@ -571,37 +697,51 @@ export class Workspace implements vscode.Disposable {
         this.words.set(key, wordFilter(text));
       }
     } catch (err) {
-      if (!isStub && err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') {
+      if (!this.disposed && !isStub && err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') {
         this.forget(key);
+      }
+    } finally {
+      if (this.reads.get(key) === ticket) {
+        this.reads.delete(key);
       }
     }
   }
 
   async scan(): Promise<void> {
+    if (this.disposed) return;
+    const seq = ++this.scanSeq;
+    const aborted = (): boolean => this.disposed || seq !== this.scanSeq;
     this.indexing = true;
     const job = (async () => {
       const t0 = Date.now();
       // 1. Load bundled BCL stubs
       try {
         const entries = await vscode.workspace.fs.readDirectory(this.stubsFolder);
+        if (aborted()) return;
         const stubUris = entries
           .filter(([name, type]) => type === vscode.FileType.File && name.endsWith('.cs'))
           .map(([name]) => vscode.Uri.joinPath(this.stubsFolder, name));
         await Promise.all(stubUris.map((u) => this.indexFile(u, 2_000_000, true)));
       } catch (err) {
-        this.log.warn(`Failed to load BCL stubs: ${String(err)}`);
+        if (!this.disposed) this.log.warn(`Failed to load BCL stubs: ${String(err)}`);
       }
+      if (aborted()) return;
 
       // 2. Index `Directory.Build.props`, `Directory.Packages.props`, and `.csproj` files (evicting removed projects)
       this.propsFiles.clear();
       const propsUris = await vscode.workspace.findFiles('**/Directory.{Build,Packages}.props', this.excludeGlob());
+      if (aborted()) return;
       await Promise.all(propsUris.map((u) => this.indexPropsFile(u)));
+      if (aborted()) return;
       const projUris = await vscode.workspace.findFiles('**/*.csproj', this.excludeGlob());
+      if (aborted()) return;
       const liveProjs = new Set(projUris.map((u) => u.toString()));
       for (const projUri of [...this.index.projects.keys()]) {
         if (!liveProjs.has(projUri)) this.index.deleteProject(projUri);
       }
       await Promise.all(projUris.map((u) => this.indexProject(u)));
+      if (aborted()) return;
+      this.pruneNugetStubs();
 
       // 3. Index open C# documents immediately
       for (const td of vscode.workspace.textDocuments) {
@@ -610,6 +750,7 @@ export class Workspace implements vscode.Disposable {
 
       // 4. Index workspace `.cs` files in batches and evict any previously indexed files now excluded or gone
       const files = await vscode.workspace.findFiles('**/*.cs', this.excludeGlob());
+      if (aborted()) return;
       const liveSet = new Set(files.map((u) => u.toString()));
       for (const [key, info] of [...this.index.files.entries()]) {
         if (!info.isStub && !this.open.has(key) && !liveSet.has(key)) {
@@ -627,12 +768,14 @@ export class Workspace implements vscode.Disposable {
         return sz;
       };
       for (let i = 0; i < files.length; i += BATCH) {
+        if (aborted()) return;
         await Promise.all(
           files.slice(i, i + BATCH).map((u) =>
             this.open.has(u.toString()) ? Promise.resolve() : this.indexFile(u, cachedMaxSize(u))
           ),
         );
       }
+      if (aborted()) return;
 
       this.indexed = true;
       this.indexing = false;
@@ -643,13 +786,22 @@ export class Workspace implements vscode.Disposable {
     await job;
   }
 
-  /** Returns parsed Docs for all workspace files whose Bloom filter may contain `word`. */
-  async candidateDocs(word: string): Promise<Doc[]> {
+  /**
+   * Streams parsed `Doc` objects for workspace files whose Bloom filter may contain `word`,
+   * releasing each batch immediately after `visitor` runs to prevent multi-hundred-MB AST heap spikes.
+   */
+  async visitCandidateDocs(
+    word: string,
+    visitor: (doc: Doc) => void,
+    token?: vscode.CancellationToken,
+  ): Promise<void> {
+    if (this.disposed || token?.isCancellationRequested) return;
     this.flush();
-    const out: Doc[] = [];
     for (const [key, entry] of this.open) {
-      if (entry.doc.src.includes(word)) out.push(entry.doc);
-      else if (!this.words.has(key)) out.push(entry.doc);
+      if (this.disposed || token?.isCancellationRequested) return;
+      if (entry.doc.src.includes(word) || !this.words.has(key)) {
+        visitor(entry.doc);
+      }
     }
     const pending: string[] = [];
     for (const [key, filter] of this.words) {
@@ -657,16 +809,26 @@ export class Workspace implements vscode.Disposable {
       if (!mayMention(filter, word)) continue;
       pending.push(key);
     }
-    const READ_BATCH = 32;
+    const READ_BATCH = 16;
     for (let i = 0; i < pending.length; i += READ_BATCH) {
+      if (this.disposed || token?.isCancellationRequested) return;
       const chunk = await Promise.all(
         pending.slice(i, i + READ_BATCH).map(async (key): Promise<Doc | undefined> => {
+          if (this.disposed || token?.isCancellationRequested) return undefined;
           try {
             const uri = vscode.Uri.parse(key);
-            const text = uri.scheme === 'file'
-              ? decodeSource(await readFile(uri.fsPath))
-              : decodeSource(await vscode.workspace.fs.readFile(uri));
-            // Reject Bloom-filter false positives before paying for lex+parse
+            const limit = this.maxFileSize(uri);
+            let text: string;
+            if (uri.scheme === 'file') {
+              const buf = await readFileBounded(uri.fsPath, limit);
+              if (!buf) return undefined;
+              text = decodeSource(buf);
+            } else {
+              const bytes = await vscode.workspace.fs.readFile(uri);
+              if (bytes.byteLength > limit) return undefined;
+              text = decodeSource(bytes);
+            }
+            if (this.disposed || token?.isCancellationRequested) return undefined;
             if (!text.includes(word)) return undefined;
             return openDoc(key, text, false, this.activeDefines(uri));
           } catch {
@@ -674,10 +836,17 @@ export class Workspace implements vscode.Disposable {
           }
         }),
       );
+      if (this.disposed || token?.isCancellationRequested) return;
       for (const d of chunk) {
-        if (d) out.push(d);
+        if (d) visitor(d);
       }
     }
+  }
+
+  /** Returns parsed Docs for matching workspace files (prefer `visitCandidateDocs` to bound peak AST memory). */
+  async candidateDocs(word: string, token?: vscode.CancellationToken): Promise<Doc[]> {
+    const out: Doc[] = [];
+    await this.visitCandidateDocs(word, (d) => out.push(d), token);
     return out;
   }
 

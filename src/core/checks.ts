@@ -227,14 +227,14 @@ export function checkDoc(doc: Doc, service: Service, opts: CheckOptions): Proble
 
   // Collect all identifier texts used outside using directives (code tokens, interpolated strings, XML doc crefs)
   const usedIdents = new Set<string>();
-  const usingSpans = doc.info.usings.map((u) => [u.start, u.end] as const);
-  let maxUsingEnd = -1;
-  for (const [, e] of usingSpans) {
-    if (e > maxUsingEnd) maxUsingEnd = e;
-  }
+  const usingSpans = doc.info.usings
+    .map((u) => [u.start, u.end] as const)
+    .sort((a, b) => a[0] - b[0]);
+  let usingIdx = 0;
   for (const tok of doc.tokens) {
     if (tok.kind === 'ident') {
-      if (tok.start <= maxUsingEnd && usingSpans.some(([s, e]) => tok.start >= s && tok.end <= e)) continue;
+      while (usingIdx < usingSpans.length && usingSpans[usingIdx][1] < tok.start) usingIdx++;
+      if (usingIdx < usingSpans.length && tok.start >= usingSpans[usingIdx][0] && tok.end <= usingSpans[usingIdx][1]) continue;
       usedIdents.add(tok.text);
     } else if (tok.kind === 'string') {
       collectInterpolatedIdents(tok.text, usedIdents);

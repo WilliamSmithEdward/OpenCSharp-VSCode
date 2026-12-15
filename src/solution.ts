@@ -4,11 +4,13 @@
  * displays Dependencies (NuGet Packages + Project References) and clean source trees
  * with `bin`/`obj` hidden, with all nodes collapsed by default.
  */
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { parseSolution, type CsProjInfo } from './core/csproj';
-import { decodeSource, type Workspace } from './workspace';
+import { decodeSource, readFileBounded, type Workspace } from './workspace';
+
+const MAX_SLN_BYTES = 2_000_000;
 
 const HIDDEN_DIRS = new Set(['bin', 'obj', '.git', '.vs', 'node_modules', 'TestResults']);
 
@@ -90,21 +92,27 @@ export function registerSolutionExplorer(workspace: Workspace): vscode.Disposabl
     async getChildren(node) {
       if (!node) {
         const allProjects = [...workspace.index.projects.values()].sort((a, b) => a.name.localeCompare(b.name));
-        const slnUris = await vscode.workspace.findFiles('**/*.{slnx,sln}', '{**/bin/**,**/obj/**,**/node_modules/**}');
+        const slnUris = await vscode.workspace.findFiles('**/*.{slnx,sln}', workspace.excludeGlob() || '{**/bin/**,**/obj/**,**/node_modules/**}');
         if (slnUris.length > 0) {
           const out: SolNode[] = [];
           const claimed = new Set<string>();
+          const normPath = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+          const projByPath = new Map<string, CsProjInfo>();
+          for (const p of allProjects) {
+            projByPath.set(normPath(vscode.Uri.parse(p.uri).fsPath), p);
+          }
           for (const slnUri of slnUris.sort((a, b) => a.fsPath.localeCompare(b.fsPath))) {
             try {
-              const text = decodeSource(await readFile(slnUri.fsPath));
+              const buf = await readFileBounded(slnUri.fsPath, MAX_SLN_BYTES);
+              if (!buf) continue;
+              const text = decodeSource(buf);
               const refs = parseSolution(text, slnUri.fsPath.toLowerCase().endsWith('.slnx'));
               if (refs.length === 0) continue;
               const slnDir = dirname(slnUri.fsPath);
               const matched: CsProjInfo[] = [];
-              const normPath = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
               for (const r of refs) {
                 const abs = normPath(resolve(slnDir, r.path.replace(/\\/g, '/')));
-                const found = allProjects.find((p) => normPath(vscode.Uri.parse(p.uri).fsPath) === abs);
+                const found = projByPath.get(abs);
                 if (found) {
                   matched.push(found);
                   claimed.add(found.uri);

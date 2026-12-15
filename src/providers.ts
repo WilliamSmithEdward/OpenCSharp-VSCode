@@ -406,6 +406,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   const pendingCodeLenses = new WeakMap<vscode.CodeLens, { entry: CodeLensEntry; docUri: vscode.Uri; range: vscode.Range }>();
+  const pendingDocLinks = new WeakMap<vscode.DocumentLink, Sym>();
 
   const disposables: vscode.Disposable[] = [
     new vscode.Disposable(() => {
@@ -903,12 +904,11 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       },
     }),
 
-    // 20. Document Links (`<see cref="Type"/>` and `<see cref="Type.Member"/>` jumping directly to symbol line)
+    // 20. Document Links (`<see cref="Type"/>` and `<see cref="Type.Member"/>`; closed-file targets resolve lazily on hover/click)
     vscode.languages.registerDocumentLinkProvider(SELECTOR, {
-      async provideDocumentLinks(document) {
+      provideDocumentLinks(document) {
         const doc = workspace.doc(document);
         const out: vscode.DocumentLink[] = [];
-        const textCache = new Map<string, Text | undefined>();
         for (const l of documentLinks(doc)) {
           let sym = workspace.index.resolveType(l.targetName, doc.info, doc.info.namespaces[0]);
           if (!sym && l.targetName.includes('.')) {
@@ -917,14 +917,32 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
             const memberName = l.targetName.slice(dot + 1);
             if (owner) sym = workspace.index.membersNamed(owner, memberName, false)[0];
           }
-          if (sym) {
-            const targetDoc = sym.uri === doc.uri ? doc : await resolveTextForUri(sym.uri, textCache);
-            const targetLine = targetDoc ? rangeOf(targetDoc, sym.nameSpan).start.line + 1 : 1;
-            const targetUri = vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` });
-            out.push(new vscode.DocumentLink(rangeOf(doc, l.span), targetUri));
+          if (!sym) continue;
+          const r = rangeOf(doc, l.span);
+          if (sym.uri === doc.uri) {
+            const targetLine = rangeOf(doc, sym.nameSpan).start.line + 1;
+            out.push(new vscode.DocumentLink(r, vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` })));
+          } else {
+            const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === sym!.uri);
+            if (openTd) {
+              const targetLine = rangeOf(workspace.doc(openTd), sym.nameSpan).start.line + 1;
+              out.push(new vscode.DocumentLink(r, vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` })));
+            } else {
+              const link = new vscode.DocumentLink(r);
+              pendingDocLinks.set(link, sym);
+              out.push(link);
+            }
           }
         }
         return out;
+      },
+      async resolveDocumentLink(link, token) {
+        const sym = pendingDocLinks.get(link);
+        if (!sym || token.isCancellationRequested) return link;
+        const targetDoc = await resolveTextForUri(sym.uri);
+        const targetLine = targetDoc ? rangeOf(targetDoc, sym.nameSpan).start.line + 1 : 1;
+        link.target = vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` });
+        return link;
       },
     }),
 
@@ -1006,6 +1024,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           return tools.formatDocument(document);
         }
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const formatted = formatCSharp(doc.src, {
           tabSize: options.tabSize,
           insertSpaces: options.insertSpaces,
@@ -1020,6 +1039,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       provideDocumentRangeFormattingEdits(document, range, options) {
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         const doc = workspace.doc(document);
+        if (!doc.src) return [];
         const res = formatCSharpRange(doc.src, range.start.line, range.end.line, {
           tabSize: options.tabSize,
           insertSpaces: options.insertSpaces,

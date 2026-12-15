@@ -38,13 +38,16 @@ export function registerPaste(workspace: Workspace): PasteController {
       }
       const textItem = dataTransfer.get('text/plain');
       const copied = textItem ? await textItem.asString() : '';
-      if (!copied) return undefined;
+      if (!copied || copied.length > 200_000) return undefined;
       const mimeUri = await dataTransfer.get(MIME)?.asString();
       const sourceUri = mimeUri || lastCopyUri;
       if (!sourceUri || sourceUri === document.uri.toString()) return undefined;
       const fromTextDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === sourceUri);
       if (!fromTextDoc) return undefined;
-      if (!mimeUri && !fromTextDoc.getText().includes(copied)) return undefined;
+      if (!mimeUri) {
+        const fromText = fromTextDoc.getText();
+        if (fromText.length > 2_500_000 || !fromText.includes(copied)) return undefined;
+      }
 
       const fromDoc = workspace.doc(fromTextDoc);
       const toDoc = workspace.doc(document);

@@ -223,7 +223,7 @@ export function lex(src: string, defines?: ReadonlySet<string>): LexResult {
             if (c1 === 42) {
               p += 2;
               while (p + 1 < len && !(src.charCodeAt(p) === 42 && src.charCodeAt(p + 1) === 47)) p++;
-              if (p + 1 < len) p += 2;
+              p = p + 1 < len ? p + 2 : len;
               continue;
             }
           }
@@ -231,6 +231,10 @@ export function lex(src: string, defines?: ReadonlySet<string>): LexResult {
             const nested = scanStringEnd(p, depth + 1);
             if (nested) {
               p = nested.end;
+              continue;
+            }
+            if (c === 36) {
+              while (p < len && src.charCodeAt(p) === 36) p++;
               continue;
             }
           }
@@ -299,6 +303,10 @@ export function lex(src: string, defines?: ReadonlySet<string>): LexResult {
           const nested = scanStringEnd(p, depth + 1);
           if (nested) {
             p = nested.end;
+            continue;
+          }
+          if (c === 36) {
+            while (p < len && src.charCodeAt(p) === 36) p++;
             continue;
           }
         }
@@ -427,6 +435,13 @@ export function lex(src: string, defines?: ReadonlySet<string>): LexResult {
           verbatim: scanned.verbatim || undefined,
           interpolated: scanned.interpolated,
         });
+        continue;
+      }
+      if (ch === 36) {
+        while (i < len && src.charCodeAt(i) === 36) {
+          tokens.push({ kind: 'punct', text: '$', start: i, end: i + 1 });
+          i++;
+        }
         continue;
       }
     }

@@ -68,12 +68,42 @@ function decodeXml(s: string): string {
   return s.replace(/&(?:lt|gt|quot|apos|#39|#xD|#13|#xA|#10|amp);/gi, (ent) => TRX_ENTITIES[ent.toLowerCase()] ?? ent);
 }
 
+/** Linear-time scanner for `<tag .../>` or `<tag ...>...</tag>` elements (avoids quadratic regex backtracking). */
+function scanXmlTag(xml: string, tagName: string): { attrs: string; body: string }[] {
+  const out: { attrs: string; body: string }[] = [];
+  const lower = xml.toLowerCase();
+  const openNeedle = `<${tagName.toLowerCase()}`;
+  const closeNeedle = `</${tagName.toLowerCase()}>`;
+  let pos = 0;
+  while (pos < xml.length) {
+    const start = lower.indexOf(openNeedle, pos);
+    if (start < 0) break;
+    const afterName = start + openNeedle.length;
+    if (afterName < xml.length && !/[\s/>]/.test(xml[afterName])) {
+      pos = afterName;
+      continue;
+    }
+    const gt = xml.indexOf('>', afterName);
+    if (gt < 0) break;
+    const selfClosing = gt > afterName && xml[gt - 1] === '/';
+    const attrs = xml.slice(afterName, selfClosing ? gt - 1 : gt);
+    if (selfClosing) {
+      out.push({ attrs, body: '' });
+      pos = gt + 1;
+      continue;
+    }
+    const closeIdx = lower.indexOf(closeNeedle, gt + 1);
+    if (closeIdx < 0) break;
+    out.push({ attrs, body: xml.slice(gt + 1, closeIdx) });
+    pos = closeIdx + closeNeedle.length;
+  }
+  return out;
+}
+
 /** Parses Visual Studio `.trx` XML test results without external XML dependencies. */
 export function parseTrx(xml: string): TrxResult[] {
   const results: TrxResult[] = [];
-  for (const m of xml.matchAll(/<UnitTestResult\b([^>]*)(?:\/>|>([\s\S]*?)<\/UnitTestResult>)/gi)) {
-    const attrs = m[1];
-    const body = m[2] ?? '';
+  for (const { attrs, body } of scanXmlTag(xml, 'UnitTestResult')) {
     const testNameRaw = /\btestName="([^"]+)"/i.exec(attrs)?.[1];
     const outcomeRaw = /\boutcome="([^"]+)"/i.exec(attrs)?.[1] ?? '';
     const durRaw = /\bduration="([^"]+)"/i.exec(attrs)?.[1];
@@ -90,10 +120,10 @@ export function parseTrx(xml: string): TrxResult[] {
       if (dm) durationMs = Math.round((Number(dm[1]) * 3600 + Number(dm[2]) * 60 + Number(dm[3])) * 1000);
     }
 
-    const msgMatch = /<Message>([\s\S]*?)<\/Message>/i.exec(body);
-    const stackMatch = /<StackTrace>([\s\S]*?)<\/StackTrace>/i.exec(body);
-    const msgText = msgMatch ? decodeXml(msgMatch[1]).trim() : '';
-    const stackText = stackMatch ? decodeXml(stackMatch[1]).trim() : '';
+    const msgMatch = scanXmlTag(body, 'Message')[0]?.body;
+    const stackMatch = scanXmlTag(body, 'StackTrace')[0]?.body;
+    const msgText = msgMatch ? decodeXml(msgMatch).trim() : '';
+    const stackText = stackMatch ? decodeXml(stackMatch).trim() : '';
     const message = msgText && stackText ? `${msgText}\n${stackText}` : (msgText || stackText || undefined);
     results.push({ testName, outcome, durationMs, message });
   }
@@ -103,10 +133,11 @@ export function parseTrx(xml: string): TrxResult[] {
 /** Parses Cobertura XML line coverage into file -> covered 1-based line numbers. */
 export function parseCobertura(xml: string): Map<string, number[]> {
   const map = new Map<string, number[]>();
-  for (const cm of xml.matchAll(/<class\b[^>]*\bfilename="([^"]+)"[^>]*>([\s\S]*?)<\/class>/gi)) {
-    const file = cm[1];
+  for (const { attrs, body } of scanXmlTag(xml, 'class')) {
+    const file = /\bfilename="([^"]+)"/i.exec(attrs)?.[1];
+    if (!file) continue;
     const lines = map.get(file) ?? [];
-    for (const lm of cm[2].matchAll(/<line\b[^>]*\bnumber="(\d+)"[^>]*\bhits="(\d+)"/gi)) {
+    for (const lm of body.matchAll(/<line\b[^>]*\bnumber="(\d+)"[^>]*\bhits="(\d+)"/gi)) {
       if (Number(lm[2]) > 0) lines.push(Number(lm[1]));
     }
     if (lines.length > 0) map.set(file, [...new Set(lines)].sort((a, b) => a - b));

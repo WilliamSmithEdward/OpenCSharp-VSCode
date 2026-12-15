@@ -220,14 +220,15 @@ export class Index {
     this.cachedGlobalUsings = undefined;
     this.cachedGlobalStaticUsings = undefined;
 
-    const removeSym = (sym: Sym, isTopLevel: boolean): void => {
-      const fqnRest = this.byFqn.get(sym.fqn)?.filter((s) => s.uri !== uri);
-      if (fqnRest?.length) this.byFqn.set(sym.fqn, fqnRest);
-      else this.byFqn.delete(sym.fqn);
+    const fqns = new Set<string>();
+    const shorts = new Set<string>();
+    const namespaces = new Set<string>();
+    const chars = new Set<string>();
+    const extKeys = new Set<string>();
 
-      const shortRest = this.byShort.get(sym.name)?.filter((s) => s.uri !== uri);
-      if (shortRest?.length) this.byShort.set(sym.name, shortRest);
-      else this.byShort.delete(sym.name);
+    const collectSym = (sym: Sym, isTopLevel: boolean): void => {
+      fqns.add(sym.fqn);
+      shorts.add(sym.name);
 
       if (sym.deprecated) {
         const c = (this.deprecatedCounts.get(sym.name) ?? 1) - 1;
@@ -237,39 +238,36 @@ export class Index {
 
       if (isTopLevel) {
         this._symbolCount = Math.max(0, this._symbolCount - 1);
-        if (sym.namespace) {
-          const nsRest = this.byNamespace.get(sym.namespace)?.filter((s) => s.uri !== uri);
-          if (nsRest?.length) this.byNamespace.set(sym.namespace, nsRest);
-          else this.byNamespace.delete(sym.namespace);
-        }
+        if (sym.namespace) namespaces.add(sym.namespace);
         const ch = sym.name[0]?.toLowerCase();
-        if (ch) {
-          const bucketMap = info.isStub ? this.globalsByChar : this.workspaceTypesByChar;
-          const bRest = bucketMap.get(ch)?.filter((s) => s.uri !== uri);
-          if (bRest?.length) bucketMap.set(ch, bRest);
-          else bucketMap.delete(ch);
-        }
+        if (ch) chars.add(ch);
       }
 
       if (sym.isExtensionMethod && sym.extensionTarget) {
-        const key = extensionKeyOf(sym.extensionTarget);
-        const eRest = this.extensionMethods.get(key)?.filter((s) => s.uri !== uri);
-        if (eRest?.length) this.extensionMethods.set(key, eRest);
-        else this.extensionMethods.delete(key);
+        extKeys.add(extensionKeyOf(sym.extensionTarget));
       }
 
       if (sym.members) {
-        for (const m of sym.members) removeSym(m, false);
+        for (const m of sym.members) collectSym(m, false);
       }
     };
 
-    for (const sym of info.symbols) removeSym(sym, true);
+    for (const sym of info.symbols) collectSym(sym, true);
 
-    for (const k of new Set(info.keys.map((u) => `${u.kind}:${u.name}`))) {
-      const rest = this.keyTable.get(k)?.filter((e) => e.uri !== uri);
-      if (rest?.length) this.keyTable.set(k, rest);
-      else this.keyTable.delete(k);
-    }
+    const pruneMap = <T extends { uri: string }>(map: Map<string, T[]>, keys: ReadonlySet<string>): void => {
+      for (const k of keys) {
+        const rest = map.get(k)?.filter((s) => s.uri !== uri);
+        if (rest?.length) map.set(k, rest);
+        else map.delete(k);
+      }
+    };
+
+    pruneMap(this.byFqn, fqns);
+    pruneMap(this.byShort, shorts);
+    pruneMap(this.byNamespace, namespaces);
+    pruneMap(info.isStub ? this.globalsByChar : this.workspaceTypesByChar, chars);
+    pruneMap(this.extensionMethods, extKeys);
+    pruneMap(this.keyTable, new Set(info.keys.map((u) => `${u.kind}:${u.name}`)));
   }
 
   byFqnAll(fqn: string): readonly Sym[] {

@@ -102,11 +102,43 @@ function expandProps(raw: string | undefined, props: Readonly<Record<string, str
   return cur;
 }
 
+/** Linear-time scanner for `<tag .../>` or `<tag ...>...</tag>` elements (avoids quadratic regex backtracking on malformed XML). */
+function scanXmlElements(xml: string, tagName: string): { attrs: string; body: string; index: number }[] {
+  const out: { attrs: string; body: string; index: number }[] = [];
+  const lower = xml.toLowerCase();
+  const openNeedle = `<${tagName.toLowerCase()}`;
+  const closeNeedle = `</${tagName.toLowerCase()}>`;
+  let pos = 0;
+  while (pos < xml.length) {
+    const start = lower.indexOf(openNeedle, pos);
+    if (start < 0) break;
+    const afterName = start + openNeedle.length;
+    if (afterName < xml.length && !/[\s/>]/.test(xml[afterName])) {
+      pos = afterName;
+      continue;
+    }
+    const gt = xml.indexOf('>', afterName);
+    if (gt < 0) break;
+    const selfClosing = gt > afterName && xml[gt - 1] === '/';
+    const attrs = xml.slice(afterName, selfClosing ? gt - 1 : gt);
+    if (selfClosing) {
+      out.push({ attrs, body: '', index: start });
+      pos = gt + 1;
+      continue;
+    }
+    const closeIdx = lower.indexOf(closeNeedle, gt + 1);
+    if (closeIdx < 0) break;
+    out.push({ attrs, body: xml.slice(gt + 1, closeIdx), index: start });
+    pos = closeIdx + closeNeedle.length;
+  }
+  return out;
+}
+
 function extractDefines(clean: string, props: Readonly<Record<string, string>>, base?: readonly string[]): string[] {
   const defineSet = new Set<string>(base ?? []);
-  for (const pg of clean.matchAll(/<PropertyGroup\b([^>]*)>([\s\S]*?)<\/PropertyGroup>/gi)) {
-    if (/\bCondition\s*=/i.test(pg[1])) continue;
-    for (const m of pg[2].matchAll(/<DefineConstants\b([^>]*)>([^<]*)<\/DefineConstants>/gi)) {
+  for (const pg of scanXmlElements(clean, 'PropertyGroup')) {
+    if (/\bCondition\s*=/i.test(pg.attrs)) continue;
+    for (const m of pg.body.matchAll(/<DefineConstants\b([^>]*)>([^<]*)<\/DefineConstants>/gi)) {
       if (/\bCondition\s*=/i.test(m[1])) continue;
       const expanded = expandProps(m[2], props) ?? m[2];
       for (const part of expanded.split(/[;,\s]+/)) {
@@ -122,9 +154,9 @@ function extractDefines(clean: string, props: Readonly<Record<string, string>>, 
 export function parseBuildProps(src: string): BuildProps {
   const clean = stripXmlComments(src);
   const properties: Record<string, string> = {};
-  for (const pg of clean.matchAll(/<PropertyGroup\b([^>]*)>([\s\S]*?)<\/PropertyGroup>/gi)) {
-    if (/\bCondition\s*=/i.test(pg[1])) continue;
-    for (const m of pg[2].matchAll(/<([A-Za-z_][A-Za-z0-9_]*)\b([^>]*)>([^<]*)<\/\1>/g)) {
+  for (const pg of scanXmlElements(clean, 'PropertyGroup')) {
+    if (/\bCondition\s*=/i.test(pg.attrs)) continue;
+    for (const m of pg.body.matchAll(/<([A-Za-z_][A-Za-z0-9_]*)\b([^>]*)>([^<]*)<\/\1>/g)) {
       if (/\bCondition\s*=/i.test(m[2])) continue;
       const val = m[3].trim();
       if (val) {
@@ -190,9 +222,9 @@ export function parseCsProj(src: string, uri: string, fileName: string, inherite
   const defineConstants = extractDefines(clean, props, inherited?.defineConstants);
 
   const packages: PackageRef[] = [];
-  for (const m of clean.matchAll(/<PackageReference\b([^>]*)(?:\/>|>([\s\S]*?)<\/PackageReference>)/gi)) {
-    const attrs = m[1];
-    const body = m[2] ?? '';
+  for (const m of scanXmlElements(clean, 'PackageReference')) {
+    const attrs = m.attrs;
+    const body = m.body;
     const inc = /\bInclude\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
     if (!inc) continue;
     const rawVer = /\bVersionOverride\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
@@ -200,7 +232,7 @@ export function parseCsProj(src: string, uri: string, fileName: string, inherite
       ?? /<Version>([^<]+)<\/Version>/i.exec(body)?.[1]?.trim()
       ?? pkgVersions[inc.toLowerCase()];
     const ver = cleanTfm(expandProps(rawVer, props));
-    packages.push({ name: inc, version: ver, line: lineAt(clean, m.index ?? 0) });
+    packages.push({ name: inc, version: ver, line: lineAt(clean, m.index) });
   }
 
   const projectRefs: ProjectRef[] = [];

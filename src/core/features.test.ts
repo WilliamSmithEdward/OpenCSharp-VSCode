@@ -11,7 +11,7 @@ import {
 import { formatCSharp, formatCSharpRange } from './format';
 import { compileGlob, matchesAny } from './glob';
 import { Index } from './index';
-import { evalPreprocessorExpr } from './lexer';
+import { evalPreprocessorExpr, lex } from './lexer';
 import { namespaceForPath, namespaceMoveEdits, usingUpdateEdits } from './move';
 import { parseNugetXml } from './nuget';
 import { parse } from './parser';
@@ -2511,5 +2511,74 @@ public class Outer
       ];
       expect(streamed.length).toBe(2);
     }
+  });
+
+  it('guards against O(N^2) lexer/formatter/razor/parser lookahead freezes, formatter indent OOM, and unclosed XML backtracking', () => {
+    // 1. O(N^2) `$`-run resistance across lexer (top-level + interpolated holes), formatter, and Razor
+    const tDollar = performance.now();
+    const dollarRun = '$'.repeat(20_000);
+    expect(lex(dollarRun).tokens.length).toBe(20_001);
+    expect(lex(`var s = $" { ${dollarRun} } ";`).tokens.some((t) => t.kind === 'string')).toBe(true);
+    expect(lex(`var s = $""" { ${dollarRun} } """;`).tokens.some((t) => t.kind === 'string')).toBe(true);
+    // Preserve valid `$@"` right after stray `$@`
+    const tricky = lex('$@$@"hi"');
+    expect(tricky.tokens.some((t) => t.kind === 'string' && t.text === '$@"hi"')).toBe(true);
+    const fmtDollar = formatCSharp(`var x = 1; // ${dollarRun}\n`, { tabSize: 4, insertSpaces: true, braces: 'allman' });
+    expect(fmtDollar === undefined || typeof fmtDollar === 'string').toBe(true);
+    const razorDollar = parseRazor(`@code {\n  // ${dollarRun}\n  ${dollarRun}\n}`);
+    expect(razorDollar.codeBlocks.length).toBe(1);
+    expect(performance.now() - tDollar).toBeLessThan(500);
+
+    // 2. Formatter indentation depth cap prevents multi-GB string allocation on unclosed `{` runs
+    const deepBraces = `${'{\n'.repeat(2000)}int x = 1;\n${'}\n'.repeat(2000)}`;
+    const preParsed = { errors: [], tokens: lex(deepBraces).tokens };
+    const formatted = formatCSharp(deepBraces, { tabSize: 4, insertSpaces: true, braces: 'keep' }, undefined, preParsed);
+    if (formatted) {
+      const targetLine = formatted.split('\n').find((l) => l.includes('int x = 1;')) ?? '';
+      const leadingSpaces = targetLine.length - targetLine.trimStart().length;
+      expect(leadingSpaces).toBeLessThanOrEqual(64 * 4);
+    }
+
+    // 3. Round 2 parser stack-safety (top-level C# 14 extensions, nested switch-expr `when` clauses) + quadratic lookahead resistance
+    const tParse = performance.now();
+    expect(() => parse(`${'extension(int x) { '.repeat(1500)}int M() => 1;${' }'.repeat(1500)}`)).not.toThrow();
+    expect(() => parse(`public class T { int M(int x) => ${'x switch { _ when '.repeat(600)}x > 0 => 1${' }'.repeat(600)}; }`)).not.toThrow();
+    expect(() => parse('[]'.repeat(3000))).not.toThrow();
+    expect(() => parse(`public class T { void M() { ${'[]'.repeat(3000)} } }`)).not.toThrow();
+    expect(() => parse(`public class T { void M() { ${'static '.repeat(3000)}int x = 1; } }`)).not.toThrow();
+    expect(() => parse(`public class T { void M() { var x = ${'('.repeat(120)}${'a.'.repeat(1500)}b${')'.repeat(120)}; } }`)).not.toThrow();
+    expect(() => parse(`using ${'a.'.repeat(3000)}b`)).not.toThrow();
+    expect(performance.now() - tParse).toBeLessThan(1500);
+
+    // 4. Linear-time XML scanners on unclosed tags in TRX, Cobertura, `.csproj`, and `Directory.Build.props`
+    const tXml = performance.now();
+    expect(parseTrx('<TestRun>' + '<UnitTestResult testName="T" outcome="Passed">'.repeat(4000)).length).toBe(0);
+    expect(parseCobertura('<coverage>' + '<class filename="A.cs">'.repeat(4000)).size).toBe(0);
+    expect(parseBuildProps('<Project>' + '<PropertyGroup>'.repeat(4000)).defineConstants).toEqual([]);
+    expect(parseCsProj('<Project>' + '<PackageReference Include="Pkg">'.repeat(4000), 'file:///A.csproj', 'A.csproj').packages).toEqual([]);
+    expect(performance.now() - tXml).toBeLessThan(200);
+
+    // 5. Deduplicated `Index.delete(uri)` and cached `highlights()` preserve sibling block scoping
+    const hlSrc = [
+      'public class C {',
+      '  void M() {',
+      '    { int v = 1; ' + 'v = v + 1; '.repeat(150) + '}',
+      '    { int v = 2; var y = v; }',
+      '  }',
+      '}',
+    ].join('\n');
+    const hlDoc = openDoc('file:///Hl.cs', hlSrc);
+    const hlIdx = new Index();
+    hlIdx.set(hlDoc.info);
+    const hlSvc = new Service(hlIdx);
+    const tHl = performance.now();
+    const firstBlockHits = hlSvc.highlights(hlDoc, hlSrc.indexOf('int v = 1') + 4);
+    const secondBlockHits = hlSvc.highlights(hlDoc, hlSrc.indexOf('int v = 2') + 4);
+    expect(performance.now() - tHl).toBeLessThan(200);
+    expect(firstBlockHits.length).toBe(301);
+    expect(secondBlockHits.length).toBe(2);
+    hlIdx.delete('file:///Hl.cs');
+    expect(hlIdx.byShortAll('C')).toEqual([]);
+    expect(hlIdx.byShortAll('M')).toEqual([]);
   });
 });

@@ -228,63 +228,73 @@ export function registerSettingsPage(): SettingsController {
       'opencsharp.settings',
       vscode.l10n.t('OpenCSharp Settings'),
       vscode.ViewColumn.One,
-      { enableScripts: true, retainContextWhenHidden: true },
+      { enableScripts: true, retainContextWhenHidden: false },
     );
     const nonce = randomBytes(16).toString('hex');
     panel.webview.html = renderHtml(nonce);
-    panel.onDidDispose(() => { panel = undefined; });
 
-    panel.webview.onDidReceiveMessage(async (msg: { type: string; key?: string; value?: unknown; scope?: 'user' | 'workspace' }) => {
-      if (msg.type === 'ready') {
-        postState();
-      } else if (msg.type === 'scope' && (msg.scope === 'user' || msg.scope === 'workspace')) {
-        scope = msg.scope;
-        postState();
-      } else if (msg.type === 'set' && msg.key) {
-        const meta = KNOWN_KEYS.get(msg.key);
-        if (!meta) return;
-        let nextVal = msg.value;
-        if (meta.type === 'boolean') {
-          if (typeof nextVal !== 'boolean') { postState(); return; }
-        } else if (meta.type === 'string') {
-          if (typeof nextVal !== 'string') { postState(); return; }
-        } else if (meta.type === 'number') {
-          const num = Number(nextVal);
-          if (!Number.isFinite(num)) { postState(); return; }
-          nextVal = meta.min !== undefined ? Math.max(meta.min, num) : num;
-        } else if (meta.type === 'enum') {
-          if (typeof nextVal !== 'string' || !(meta.options ?? []).some((o) => o.value === nextVal)) { postState(); return; }
-        } else if (meta.type === 'stringArray') {
-          if (!Array.isArray(nextVal) || !nextVal.every((x) => typeof x === 'string')) { postState(); return; }
-        } else if (meta.type === 'severityMap') {
-          const allowedLevels = new Set(['error', 'warning', 'information', 'hint', 'off']);
-          const allowedCodes = new Set<string>(DIAGNOSTIC_CODES);
-          if (!nextVal || typeof nextVal !== 'object' || Array.isArray(nextVal)) { postState(); return; }
-          const cleanMap: Record<string, string> = {};
-          for (const [k, v] of Object.entries(nextVal as Record<string, unknown>)) {
-            if (allowedCodes.has(k) && typeof v === 'string' && allowedLevels.has(v)) {
-              cleanMap[k] = v;
+    const msgSub = panel.webview.onDidReceiveMessage(async (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const msg = raw as { type?: unknown; key?: unknown; value?: unknown; scope?: unknown };
+      if (typeof msg.type !== 'string') return;
+      try {
+        if (msg.type === 'ready') {
+          postState();
+        } else if (msg.type === 'scope' && (msg.scope === 'user' || msg.scope === 'workspace')) {
+          scope = msg.scope;
+          postState();
+        } else if (msg.type === 'set' && typeof msg.key === 'string') {
+          const meta = KNOWN_KEYS.get(msg.key);
+          if (!meta) return;
+          let nextVal = msg.value;
+          if (meta.type === 'boolean') {
+            if (typeof nextVal !== 'boolean') { postState(); return; }
+          } else if (meta.type === 'string') {
+            if (typeof nextVal !== 'string') { postState(); return; }
+          } else if (meta.type === 'number') {
+            const num = Number(nextVal);
+            if (!Number.isFinite(num)) { postState(); return; }
+            nextVal = meta.min !== undefined ? Math.max(meta.min, num) : num;
+          } else if (meta.type === 'enum') {
+            if (typeof nextVal !== 'string' || !(meta.options ?? []).some((o) => o.value === nextVal)) { postState(); return; }
+          } else if (meta.type === 'stringArray') {
+            if (!Array.isArray(nextVal) || !nextVal.every((x) => typeof x === 'string')) { postState(); return; }
+          } else if (meta.type === 'severityMap') {
+            const allowedLevels = new Set(['error', 'warning', 'information', 'hint', 'off']);
+            const allowedCodes = new Set<string>(DIAGNOSTIC_CODES);
+            if (!nextVal || typeof nextVal !== 'object' || Array.isArray(nextVal)) { postState(); return; }
+            const cleanMap: Record<string, string> = {};
+            for (const [k, v] of Object.entries(nextVal as Record<string, unknown>)) {
+              if (allowedCodes.has(k) && typeof v === 'string' && allowedLevels.has(v)) {
+                cleanMap[k] = v;
+              }
             }
+            nextVal = cleanMap;
           }
-          nextVal = cleanMap;
+          const target = scope === 'workspace' && vscode.workspace.workspaceFolders?.length
+            ? vscode.ConfigurationTarget.Workspace
+            : vscode.ConfigurationTarget.Global;
+          await vscode.workspace.getConfiguration('opencsharp').update(msg.key, nextVal, target);
+          postState();
+        } else if (msg.type === 'reset' && typeof msg.key === 'string') {
+          if (!KNOWN_KEYS.has(msg.key)) return;
+          const target = scope === 'workspace' && vscode.workspace.workspaceFolders?.length
+            ? vscode.ConfigurationTarget.Workspace
+            : vscode.ConfigurationTarget.Global;
+          await vscode.workspace.getConfiguration('opencsharp').update(msg.key, undefined, target);
+          postState();
+        } else if (msg.type === 'copy' && typeof msg.key === 'string') {
+          if (!KNOWN_KEYS.has(msg.key)) return;
+          await vscode.env.clipboard.writeText(`opencsharp.${msg.key}`);
+          void vscode.window.setStatusBarMessage(vscode.l10n.t('Copied opencsharp.{0}', msg.key), 2000);
         }
-        const target = scope === 'workspace' && vscode.workspace.workspaceFolders?.length
-          ? vscode.ConfigurationTarget.Workspace
-          : vscode.ConfigurationTarget.Global;
-        await vscode.workspace.getConfiguration('opencsharp').update(msg.key, nextVal, target);
-        postState();
-      } else if (msg.type === 'reset' && msg.key) {
-        if (!KNOWN_KEYS.has(msg.key)) return;
-        const target = scope === 'workspace' && vscode.workspace.workspaceFolders?.length
-          ? vscode.ConfigurationTarget.Workspace
-          : vscode.ConfigurationTarget.Global;
-        await vscode.workspace.getConfiguration('opencsharp').update(msg.key, undefined, target);
-        postState();
-      } else if (msg.type === 'copy' && msg.key) {
-        if (!KNOWN_KEYS.has(msg.key)) return;
-        await vscode.env.clipboard.writeText(`opencsharp.${msg.key}`);
-        void vscode.window.setStatusBarMessage(vscode.l10n.t('Copied opencsharp.{0}', msg.key), 2000);
+      } catch {
+        // Ignore transient configuration update errors if panel closes mid-flight
       }
+    });
+    panel.onDidDispose(() => {
+      msgSub.dispose();
+      panel = undefined;
     });
   };
 

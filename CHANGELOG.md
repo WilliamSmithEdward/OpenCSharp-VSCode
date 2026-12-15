@@ -2,6 +2,13 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **Memory & Heap Hardening**: Streamed cross-file reference, rename, call hierarchy, dependant, and namespace-move scans in bounded batches with cancellation instead of holding all candidate ASTs in RAM; detached all strings in NuGet XML doc parsing to prevent V8 `SlicedString` pinning of multi-MB `.xml` files; added global NuGet XML size/count caps, in-flight deduplication, and stale stub pruning; fixed leaks from closed non-file/excluded documents, monotonically growing read-ticket maps, append-only implicit global usings, unbounded member caches, and uncleaned loose-file run directories; switched the Settings webview to `retainContextWhenHidden: false`.
+- **Crash, Stack Overflow & ReDoS Guards**: Guarded all recursive parser paths (`parseTypeRef`, namespaces, types, C# 14 extensions, unary/cast/assignment/null-coalesce/query expressions), preprocessor `#if` evaluation, deep left-leaning expression inference, and generic type-argument substitution against stack overflow and exponential expansion; replaced backtracking glob regexes with a linear-time iterative glob matcher; enforced file-size guards across open documents, workspace diagnostic sweeps, bulk formatting, and `.speedscope.json` CPU profiles; hardened Speedscope parsing against malformed JSON.
+- **Process Trees, Watchers & Lifecycle Safety**: Enabled `ignoreChangeEvents` and burst capping on the workspace `**/*` watcher; terminated full child process trees on debug/build/test cancellation, superseded `onSave` builds, and extension deactivation; coalesced inline debug output chunks to avoid Debug Console IPC floods; wrapped test runs in `try/finally` with isolated temp TRX directories; moved closed-file CodeLens disk I/O to lazy `resolveCodeLens`; debounced Test Explorer updates on declaration edits; added post-dispose guards across workspace, providers, profiler, launchpad, solution explorer, and settings.
+
 ## 1.0.0
 
 Initial release of OpenCSharp: fast, MIT-licensed C# and .NET language intelligence, Solution Explorer, debugging, testing, and profiling for VS Code, with zero third-party runtime dependencies.

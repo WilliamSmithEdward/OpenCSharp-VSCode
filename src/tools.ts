@@ -1,12 +1,12 @@
 /**
  * Runs external .NET project tools (`dotnet build`, `dotnet format`) in trusted workspaces.
  */
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { parseMsBuildOutput, splitCommandArgs } from './core/tools';
-import { activeFolder, detectDotnetVersion, dotnetEnvFor, dotnetExecutable, ensureDotnetSdk } from './launchpad';
+import { activeFolder, detectDotnetVersion, dotnetEnvFor, dotnetExecutable, ensureDotnetSdk, killProcessTree } from './launchpad';
 import { decodeSource, type Workspace } from './workspace';
 
 export interface ToolsController {
@@ -15,46 +15,74 @@ export interface ToolsController {
   formatDocument(doc: vscode.TextDocument): Promise<vscode.TextEdit[] | undefined>;
 }
 
-function runCommand(cmd: string, args: string[], cwd: string): Promise<{ stdout: string; stderr: string }> {
+function runCommand(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  onSpawn?: (child: ChildProcess) => void,
+  onDone?: (child: ChildProcess) => void,
+): Promise<{ stdout: string; stderr: string }> {
   const extraEnv = dotnetEnvFor(cmd);
   return new Promise((res) => {
-    execFile(
+    const child = execFile(
       cmd,
       args,
       { cwd, timeout: 60000, maxBuffer: 8 * 1024 * 1024, env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
       (_err, stdout, stderr) => {
+        onDone?.(child);
         res({ stdout: stdout ?? '', stderr: stderr ?? '' });
       },
     );
+    onSpawn?.(child);
   });
 }
 
 export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspace): ToolsController {
   const collection = vscode.languages.createDiagnosticCollection('OpenCSharp Build');
   const folderTickets = new Map<string, number>();
+  const activeByFolder = new Map<string, ChildProcess>();
+  const activeChildren = new Set<ChildProcess>();
+  let disposed = false;
 
   const analyseFolder = async (folder: vscode.WorkspaceFolder, clearFirst = true, notifyMissing = false): Promise<void> => {
-    if (!vscode.workspace.isTrusted) return;
+    if (disposed || !vscode.workspace.isTrusted) return;
     const folderKey = folder.uri.toString();
     const ticket = (folderTickets.get(folderKey) ?? 0) + 1;
     folderTickets.set(folderKey, ticket);
+    const prevChild = activeByFolder.get(folderKey);
+    if (prevChild) {
+      activeByFolder.delete(folderKey);
+      killProcessTree(prevChild);
+    }
     const custom = vscode.workspace.getConfiguration('opencsharp', folder.uri).get<string>('build.command', '').trim();
     let parts: string[];
     if (custom) {
       parts = splitCommandArgs(custom);
     } else if (notifyMissing) {
       const sdk = await ensureDotnetSdk(folder.uri);
-      if (!sdk) return;
+      if (!sdk || disposed || folderTickets.get(folderKey) !== ticket) return;
       parts = [sdk.executable, 'build', '--no-restore', '-v', 'q'];
     } else {
       const exe = dotnetExecutable(folder.uri);
-      if (!(await detectDotnetVersion(exe, folder.uri.fsPath))) return;
+      if (!(await detectDotnetVersion(exe, folder.uri.fsPath)) || disposed || folderTickets.get(folderKey) !== ticket) return;
       parts = [exe, 'build', '--no-restore', '-v', 'q'];
     }
     if (parts.length === 0) return;
     log.info(`Running build diagnostics: ${parts.join(' ')}`);
-    const { stdout, stderr } = await runCommand(parts[0], parts.slice(1), folder.uri.fsPath);
-    if (folderTickets.get(folderKey) !== ticket) return;
+    const { stdout, stderr } = await runCommand(
+      parts[0],
+      parts.slice(1),
+      folder.uri.fsPath,
+      (child) => {
+        activeChildren.add(child);
+        activeByFolder.set(folderKey, child);
+      },
+      (child) => {
+        activeChildren.delete(child);
+        if (activeByFolder.get(folderKey) === child) activeByFolder.delete(folderKey);
+      },
+    );
+    if (disposed || folderTickets.get(folderKey) !== ticket) return;
     const parsed = parseMsBuildOutput(`${stdout}\n${stderr}`);
 
     const byUri = new Map<string, vscode.Diagnostic[]>();
@@ -118,7 +146,14 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       parts = [sdk.executable, 'format', '--include', doc.uri.fsPath];
     }
     if (parts.length === 0) return undefined;
-    await runCommand(parts[0], parts.slice(1), cwd);
+    await runCommand(
+      parts[0],
+      parts.slice(1),
+      cwd,
+      (child) => activeChildren.add(child),
+      (child) => activeChildren.delete(child),
+    );
+    if (disposed) return undefined;
     try {
       const after = decodeSource(await readFile(doc.uri.fsPath));
       if (after && after !== before) {
@@ -143,7 +178,18 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
   const cmd = vscode.commands.registerCommand('opencsharp.analyseWorkspace', () => void analyseWorkspace());
 
   return {
-    disposables: [collection, onSave, cmd],
+    disposables: [
+      new vscode.Disposable(() => {
+        disposed = true;
+        for (const c of activeChildren) killProcessTree(c);
+        activeChildren.clear();
+        activeByFolder.clear();
+        folderTickets.clear();
+      }),
+      collection,
+      onSave,
+      cmd,
+    ],
     analyseWorkspace,
     formatDocument,
   };

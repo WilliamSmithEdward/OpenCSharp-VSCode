@@ -101,6 +101,8 @@ export function evalPreprocessorExpr(expr: string, defines: ReadonlySet<string>)
     parts.push(m[0]);
   }
   let idx = 0;
+  let depth = 0;
+  const MAX_PP_DEPTH = 128;
   const parseOr = (): boolean => {
     let v = parseAnd();
     while (parts[idx] === '||') { idx++; v = parseAnd() || v; }
@@ -121,12 +123,29 @@ export function evalPreprocessorExpr(expr: string, defines: ReadonlySet<string>)
     return v;
   };
   const parseUnary = (): boolean => {
-    if (parts[idx] === '!') { idx++; return !parseUnary(); }
+    if (depth >= MAX_PP_DEPTH) {
+      idx = parts.length;
+      return false;
+    }
+    if (parts[idx] === '!') {
+      idx++;
+      depth++;
+      try {
+        return !parseUnary();
+      } finally {
+        depth--;
+      }
+    }
     if (parts[idx] === '(') {
       idx++;
-      const v = parseOr();
-      if (parts[idx] === ')') idx++;
-      return v;
+      depth++;
+      try {
+        const v = parseOr();
+        if (parts[idx] === ')') idx++;
+        return v;
+      } finally {
+        depth--;
+      }
     }
     const sym = parts[idx++] ?? '';
     if (sym === 'true') return true;

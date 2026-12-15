@@ -9,9 +9,12 @@ import {
   looseFileCsprojXml, mergeBuildProps, parseBuildProps, parseCsProj, parseDotnetMajorVersion, parseSolution,
 } from './csproj';
 import { formatCSharp, formatCSharpRange } from './format';
+import { compileGlob, matchesAny } from './glob';
 import { Index } from './index';
+import { evalPreprocessorExpr } from './lexer';
 import { namespaceForPath, namespaceMoveEdits, usingUpdateEdits } from './move';
 import { parseNugetXml } from './nuget';
+import { parse } from './parser';
 import { pasteUsingEdits } from './paste';
 import { parseSpeedscope } from './profile';
 import { documentLinks, foldingRanges, selectionRanges } from './ranges';
@@ -2386,5 +2389,127 @@ public class Outer
     expect(doc.errors).toEqual([]);
     expect(lenses.length).toBe(24001);
     expect(elapsedMs).toBeLessThan(1000);
+  });
+
+  it('guards against stack overflows on deeply nested C# syntax, preprocessor directives, and long expression chains', () => {
+    const N = 1500;
+    const cases = [
+      // Deeply nested generics, tuple types, ref prefixes, casts
+      `public class T { public ${'A<'.repeat(N)}int${'>'.repeat(N)} X; }`,
+      `public class T { public ${'('.repeat(N)}int${')'.repeat(N)} X; }`,
+      `public class T { public ${'ref '.repeat(N)}int X; }`,
+      // Deeply nested namespaces, classes, C# 14 extension blocks
+      `${'namespace N { '.repeat(N)}public class Leaf {}${' }'.repeat(N)}`,
+      `${'public class C { '.repeat(N)}int x;${' }'.repeat(N)}`,
+      `public static class E { ${'extension(int x) { '.repeat(N)}int M() => 1;${' }'.repeat(N)} }`,
+      // Right-recursive expressions: assignments, null-coalescing, unary, casts, LINQ queries
+      `public class T { void M(int a) { ${'a = '.repeat(N)}1; } }`,
+      `public class T { void M(object? a) { var x = ${'a ?? '.repeat(N)}a; } }`,
+      `public class T { void M(bool a) { var x = ${'!'.repeat(N)}a; } }`,
+      `public class T { void M(object a) { var x = ${'(int)'.repeat(N)}a; } }`,
+      `public class T { void M(int[] xs) { var x = ${'from y in '.repeat(400)}xs select y; } }`,
+    ];
+    for (const src of cases) {
+      expect(() => parse(src)).not.toThrow();
+    }
+
+    // Deeply nested preprocessor `#if` expressions
+    expect(evalPreprocessorExpr(`${'('.repeat(N)}DEBUG${')'.repeat(N)}`, new Set(['DEBUG']))).toBe(false);
+    expect(evalPreprocessorExpr(`${'!'.repeat(N)}DEBUG`, new Set(['DEBUG']))).toBe(false);
+    expect(evalPreprocessorExpr('((DEBUG && !RELEASE))', new Set(['DEBUG']))).toBe(true);
+
+    // 5,000-term left-leaning string concatenation and member chain (iterative AST build -> must not overflow in Service or checkDoc)
+    const longConcat = `public class BigExpr { public void M() { var s = ${Array(5000).fill('"x"').join(' + ')}; } }`;
+    const longMember = `public class BigMem { public void M(dynamic a) { var eq = a${'.b'.repeat(4000)} == a${'.b'.repeat(4000)}; } }`;
+    const idx = new Index();
+    const concatDoc = openDoc('file:///BigExpr.cs', longConcat);
+    const memDoc = openDoc('file:///BigMem.cs', longMember);
+    idx.set(concatDoc.info);
+    idx.set(memDoc.info);
+    const svc = new Service(idx);
+    expect(svc.hover(concatDoc, concatDoc.src.indexOf('var s') + 4)?.markdown).toContain('string s');
+    expect(() => checkDoc(memDoc, svc, { problems: true })).not.toThrow();
+  });
+
+  it('prevents exponential generic substitution blowup, glob ReDoS, malformed Speedscope crashes, and stale index leaks', () => {
+    // 1. Exponential doubling generic base chain (`C0<T> : C1<Pair<T, T>>`, ..., `C28<T> : C29<Pair<T, T>>`)
+    const chainLines = ['public class Pair<A, B> {}', 'public class C29<T> { public T Val => default!; }'];
+    for (let i = 28; i >= 0; i--) {
+      chainLines.push(`public class C${i}<T> : C${i + 1}<Pair<T, T>> {}`);
+    }
+    chainLines.push('public class Use { void M(C0<int> c) { var v = c.Val; } }');
+    const chainDoc = openDoc('file:///Chain.cs', chainLines.join('\n'));
+    const idx = new Index();
+    idx.set(chainDoc.info);
+    const svc = new Service(idx);
+    const vHover = svc.hover(chainDoc, chainDoc.src.indexOf('var v') + 4);
+    expect((vHover?.markdown.length ?? 0)).toBeLessThan(2048);
+
+    // 2. Linear-time `compileGlob`: resists ReDoS and preserves standard exclude semantics
+    const evilGlob = compileGlob('**/a/**/b/**/c/**/d/**/e/**/f/**');
+    const deepPath = `${'a/b/c/d/e/'.repeat(12)}miss.cs`;
+    const t0 = performance.now();
+    expect(evilGlob(deepPath)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(50);
+    const standard = ['**/bin/**', '**/obj/**', '**/*.{g,Designer}.cs'].map(compileGlob);
+    expect(matchesAny('C:\\repo\\App\\bin\\Debug\\App.cs', standard)).toBe(true);
+    expect(matchesAny('/repo/Form1.Designer.cs', standard)).toBe(true);
+    expect(matchesAny('/repo/Src/App.cs', standard)).toBe(false);
+
+    // 3. Linear-time NuGet XML parser on malformed unclosed tags + valid entries
+    const tNuget = performance.now();
+    const unclosed = '<doc><members>' + '<member name="T:Broken.Type">'.repeat(4000) + '</members></doc>';
+    expect(parseNugetXml(unclosed, 'file:///broken.xml').symbols).toEqual([]);
+    expect(performance.now() - tNuget).toBeLessThan(100);
+
+    // 4. Malformed Speedscope JSON never throws TypeError
+    const badSpeedscope = JSON.stringify({
+      shared: { frames: [null, { name: 42, line: 'oops' }] },
+      profiles: [
+        { type: 'sampled', samples: [null, 123, [0, 'bad', 1]], weights: [1, 2, 3] },
+      ],
+    });
+    expect(() => parseSpeedscope(badSpeedscope)).not.toThrow();
+    const badEvented = JSON.stringify({
+      shared: { frames: [{ name: 'Ok' }] },
+      profiles: [{ type: 'evented', events: [null, 'bad', { type: 'O', frame: null, at: 1 }, { type: 'C', frame: 0, at: 5 }] }],
+    });
+    expect(() => parseSpeedscope(badEvented)).not.toThrow();
+
+    // 5. Project implicit global usings are cleaned up when `.csproj` is deleted, and `Index.clear()` empties all state
+    const projIdx = new Index();
+    const proj = parseCsProj(
+      '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net9.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>',
+      'file:///App.csproj',
+      'App.csproj',
+    );
+    projIdx.setProject(proj);
+    expect(projIdx.globalUsings.has('System.Linq')).toBe(true);
+    projIdx.deleteProject('file:///App.csproj');
+    expect(projIdx.globalUsings.has('System.Linq')).toBe(false);
+    projIdx.set(chainDoc.info);
+    expect(projIdx.symbolCount).toBeGreaterThan(0);
+    projIdx.clear();
+    expect(projIdx.files.size).toBe(0);
+    expect(projIdx.symbolCount).toBe(0);
+
+    // 6. Streaming `referencesInDoc` + `prepareRenameTarget` match full `references`/`rename`
+    const aDoc = openDoc('file:///A.cs', 'namespace Demo; public class Widget { public void Ping() {} }');
+    const bDoc = openDoc('file:///B.cs', 'namespace Demo; public class Caller { void Go(Widget w) { w.Ping(); } }');
+    const refIdx = new Index();
+    refIdx.set(aDoc.info);
+    refIdx.set(bDoc.info);
+    const refSvc = new Service(refIdx);
+    const pingOff = aDoc.src.indexOf('Ping');
+    const target = refSvc.prepareRenameTarget(aDoc, pingOff, 'Pong');
+    expect(target?.kind).toBe('sym');
+    if (target?.kind === 'sym') {
+      const seen = new Set<string>();
+      const streamed = [
+        ...refSvc.referencesInDoc(target.sym, aDoc, true, target.allowedContainers, seen),
+        ...refSvc.referencesInDoc(target.sym, bDoc, true, target.allowedContainers, seen),
+      ];
+      expect(streamed.length).toBe(2);
+    }
   });
 });

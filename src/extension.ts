@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { registerCsProj } from './csproj';
 import { registerDebugger } from './debugger';
-import { registerLaunchpad } from './launchpad';
+import { cleanupLooseRunDirs, registerLaunchpad } from './launchpad';
 import { registerMove } from './move';
 import { registerPaste } from './paste';
 import { registerProfiler } from './profiler';
@@ -63,4 +63,8 @@ export function activate(context: vscode.ExtensionContext): OpenCSharpApi {
     testCount: () => testing.testCount(),
     settingsOpen: () => settings.isOpen(),
   };
+}
+
+export function deactivate(): void {
+  cleanupLooseRunDirs();
 }

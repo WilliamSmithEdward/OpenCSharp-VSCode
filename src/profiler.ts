@@ -2,10 +2,12 @@
  * Profile tree view and inline hot-line editor decorations for `.speedscope.json` .NET CPU profiles.
  */
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { parseSpeedscope, type ParsedProfile, type ProfileFunc } from './core/profile';
+
+const MAX_PROFILE_BYTES = 50 * 1024 * 1024;
 
 export interface ProfilerController {
   disposables: vscode.Disposable[];
@@ -13,6 +15,7 @@ export interface ProfilerController {
 }
 
 export function registerProfiler(): ProfilerController {
+  let disposed = false;
   let profile: ParsedProfile | undefined;
   let order: 'self' | 'inclusive' = 'self';
   const shown = new Map<string, string[]>();
@@ -23,6 +26,7 @@ export function registerProfiler(): ProfilerController {
   });
 
   const updateDecorations = (): void => {
+    if (disposed) return;
     shown.clear();
     for (const editor of vscode.window.visibleTextEditors) {
       if (!profile || editor.document.languageId !== 'csharp') {
@@ -63,8 +67,10 @@ export function registerProfiler(): ProfilerController {
   };
 
   const setContext = async (): Promise<void> => {
+    if (disposed) return;
     await vscode.commands.executeCommand('setContext', 'opencsharp.profileOpen', profile !== undefined);
     await vscode.commands.executeCommand('setContext', 'opencsharp.profileOrder', order);
+    if (disposed) return;
     emitter.fire(undefined);
     updateDecorations();
   };
@@ -121,11 +127,17 @@ export function registerProfiler(): ProfilerController {
     if (!target) return;
     let text: string;
     try {
+      const st = await stat(target.fsPath);
+      if (st.size > MAX_PROFILE_BYTES) {
+        void vscode.window.showErrorMessage(vscode.l10n.t('CPU profile file exceeds the 50 MB size limit.'));
+        return;
+      }
       text = await readFile(target.fsPath, 'utf8');
     } catch {
       void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse CPU profile file.'));
       return;
     }
+    if (disposed) return;
     const parsed = parseSpeedscope(text);
     if (!parsed) {
       void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse CPU profile file.'));
@@ -138,6 +150,11 @@ export function registerProfiler(): ProfilerController {
   return {
     shown,
     disposables: [
+      new vscode.Disposable(() => {
+        disposed = true;
+        profile = undefined;
+        shown.clear();
+      }),
       view,
       emitter,
       deco,

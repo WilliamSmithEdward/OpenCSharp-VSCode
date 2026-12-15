@@ -5,7 +5,7 @@
  * partial type merging, iterative cycle-safe inheritance linearization,
  * extension method index, O(1) obsolete pre-filter, and project metadata.
  */
-import type { CsProjInfo } from './csproj';
+import { implicitGlobalUsings, type CsProjInfo } from './csproj';
 import { clrNameOf, type FileInfo, type FrameworkKeyKind, type FrameworkKeyUse, type Sym } from './symbols';
 
 export function baseTypeName(raw: string): string {
@@ -47,6 +47,13 @@ export class Index {
   get globalUsings(): ReadonlySet<string> {
     if (!this.cachedGlobalUsings) {
       this.cachedGlobalUsings = new Set<string>(this.implicitGlobalUsings);
+      for (const proj of this.projects.values()) {
+        if (proj.implicitUsings) {
+          for (const ns of implicitGlobalUsings(proj.sdk)) {
+            this.cachedGlobalUsings.add(ns);
+          }
+        }
+      }
       for (const f of this.files.values()) {
         for (const gu of f.globalUsings) {
           if (gu.target && !gu.isStatic && !gu.alias) this.cachedGlobalUsings.add(gu.target);
@@ -114,10 +121,33 @@ export class Index {
 
   setProject(proj: CsProjInfo): void {
     this.projects.set(proj.uri, proj);
+    this.cachedGlobalUsings = undefined;
   }
 
   deleteProject(uri: string): void {
     this.projects.delete(uri);
+    this.cachedGlobalUsings = undefined;
+  }
+
+  /** Releases all indexed files, symbols, projects, and caches (called on workspace disposal). */
+  clear(): void {
+    this.files.clear();
+    this.projects.clear();
+    this.byFqn.clear();
+    this.byShort.clear();
+    this.byNamespace.clear();
+    this.globalsByChar.clear();
+    this.workspaceTypesByChar.clear();
+    this.extensionMethods.clear();
+    this.memberCache.clear();
+    this.memberByNameCache.clear();
+    this.keyTable.clear();
+    this.deprecatedCounts.clear();
+    this.implicitGlobalUsings.clear();
+    this.cachedGlobalUsings = undefined;
+    this.cachedGlobalStaticUsings = undefined;
+    this.children = undefined;
+    this._symbolCount = 0;
   }
 
   set(info: FileInfo): void {
@@ -401,6 +431,10 @@ export class Index {
       }
     }
 
+    if (this.memberCache.size >= 2048) {
+      this.memberCache.clear();
+      this.memberByNameCache.clear();
+    }
     this.memberCache.set(cacheKey, out);
     return out;
   }
@@ -418,6 +452,9 @@ export class Index {
           byName.set(m.name, list);
         }
         list.push(m);
+      }
+      if (this.memberByNameCache.size >= 2048) {
+        this.memberByNameCache.clear();
       }
       this.memberByNameCache.set(cacheKey, byName);
     }

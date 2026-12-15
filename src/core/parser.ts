@@ -223,6 +223,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   /** Parses a C# type expression (primitives, generics, tuples, nullable `?`, arrays `[]`, pointers `*`). */
   function parseTypeRef(inIsPattern = false): { text: string; span: Span } {
     const start = peek().start;
+    return enter({ text: '', span: { start, end: start } }, () => {
     let text = '';
 
     // Tuple type `(int a, string b)`
@@ -310,6 +311,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
 
     const end = pos > 0 ? tokens[pos - 1].end : start;
     return { text, span: { start, end: Math.max(end, start) } };
+    });
   }
 
   /**
@@ -536,6 +538,14 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   function parseNamespaceDecl(): NamespaceDecl {
     const start = expect('namespace').start;
     const q = parseQualifiedName();
+    if (depth >= MAX_DEPTH) {
+      if (is('{')) skipBalanced('{', '}');
+      else eat(';');
+      const end = tokens[Math.max(0, pos - 1)].end;
+      return { kind: 'Namespace', name: q.text, nameSpan: q.span, fileScoped: false, usings: [], members: [], start, end };
+    }
+    depth++;
+    try {
     if (eat(';')) {
       // File-scoped namespace (C# 10+)
       const usings: UsingDecl[] = [];
@@ -572,6 +582,9 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     const close = expect('}');
     eat(';');
     return { kind: 'Namespace', name: q.text, nameSpan: q.span, fileScoped: false, usings, members, start, end: close.end };
+    } finally {
+      depth--;
+    }
   }
 
   function parseTypeDecl(start: number, attributes: AttributeNode[], modifiers: string[]): TypeDecl {
@@ -613,6 +626,14 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     if (eat(';')) {
       // Record without body: `public record User(int Id, string Name);`
     } else if (is('{')) {
+      if (depth >= MAX_DEPTH) {
+        const open = peek();
+        skipBalanced('{', '}');
+        bodySpan = { start: open.start, end: tokens[Math.max(0, pos - 1)].end };
+        eat(';');
+      } else {
+      depth++;
+      try {
       const open = next();
       if (typeKind === 'enum') {
         while (!atEnd() && !is('}')) {
@@ -649,6 +670,10 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       const close = expect('}');
       bodySpan = { start: open.start, end: close.end };
       eat(';');
+      } finally {
+        depth--;
+      }
+      }
     }
 
     const end = tokens[Math.max(0, pos - 1)].end;
@@ -884,24 +909,34 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       parseWhereClauses(extTypeParams);
       const recv = recvParams[0];
       const lifted: Decl[] = [];
-      if (eat('{')) {
-        while (!atEnd() && !is('}')) {
-          const b = pos;
-          for (const m of parseTypeMember(enclosingTypeName) ?? []) {
-            if (m.kind === 'Method' || m.kind === 'Property') {
-              if (!m.modifiers.includes('static')) m.modifiers = ['static', ...m.modifiers];
-              if (m.kind === 'Method' && recv) {
-                m.params = [{ ...recv, modifiers: ['this', ...recv.modifiers] }, ...m.params];
-                if (extTypeParams.length) m.typeParams = [...extTypeParams, ...m.typeParams];
-              } else if (m.kind === 'Property' && recv?.type) {
-                m.extensionTarget = recv.type;
-              }
-            }
-            lifted.push(m);
-          }
-          if (pos === b) next();
+      if (is('{')) {
+        if (depth >= MAX_DEPTH) {
+          skipBalanced('{', '}');
+          return lifted;
         }
-        expect('}');
+        depth++;
+        try {
+          next(); // {
+          while (!atEnd() && !is('}')) {
+            const b = pos;
+            for (const m of parseTypeMember(enclosingTypeName) ?? []) {
+              if (m.kind === 'Method' || m.kind === 'Property') {
+                if (!m.modifiers.includes('static')) m.modifiers = ['static', ...m.modifiers];
+                if (m.kind === 'Method' && recv) {
+                  m.params = [{ ...recv, modifiers: ['this', ...recv.modifiers] }, ...m.params];
+                  if (extTypeParams.length) m.typeParams = [...extTypeParams, ...m.typeParams];
+                } else if (m.kind === 'Property' && recv?.type) {
+                  m.extensionTarget = recv.type;
+                }
+              }
+              lifted.push(m);
+            }
+            if (pos === b) next();
+          }
+          expect('}');
+        } finally {
+          depth--;
+        }
       }
       return lifted;
     }
@@ -1732,41 +1767,41 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     expect('in');
     queryDepth++;
     try {
-      const source = parseAssign();
+      const source = parseExpr();
       const clauses: Expr[] = [];
       while (!atEnd() && !is(';') && !is(')') && !is('}') && !is(',') && !is(']')) {
         const before = pos;
         if (eat('where')) {
-          clauses.push(parseAssign());
+          clauses.push(parseExpr());
         } else if (eat('select')) {
-          clauses.push(parseAssign());
+          clauses.push(parseExpr());
           if (eat('into')) next();
         } else if (eat('orderby')) {
-          clauses.push(parseAssign());
+          clauses.push(parseExpr());
           eat('ascending') || eat('descending');
           while (eat(',')) {
-            clauses.push(parseAssign());
+            clauses.push(parseExpr());
             eat('ascending') || eat('descending');
           }
         } else if (eat('let')) {
           next(); // ident
           eat('=');
-          clauses.push(parseAssign());
+          clauses.push(parseExpr());
         } else if (eat('group')) {
-          clauses.push(parseAssign());
-          if (eat('by')) clauses.push(parseAssign());
+          clauses.push(parseExpr());
+          if (eat('by')) clauses.push(parseExpr());
           if (eat('into')) next();
         } else if (eat('join')) {
           if (!(peek().kind === 'ident' && is('in', 1))) parseTypeRef();
           next();
-          if (eat('in')) clauses.push(parseAssign());
-          if (eat('on')) clauses.push(parseAssign());
-          if (eat('equals')) clauses.push(parseAssign());
+          if (eat('in')) clauses.push(parseExpr());
+          if (eat('on')) clauses.push(parseExpr());
+          if (eat('equals')) clauses.push(parseExpr());
           if (eat('into')) next();
         } else if (eat('from')) {
           if (!(peek().kind === 'ident' && is('in', 1))) parseTypeRef();
           next();
-          if (eat('in')) clauses.push(parseAssign());
+          if (eat('in')) clauses.push(parseExpr());
         } else {
           break;
         }
@@ -1944,13 +1979,13 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     if (looksLikeLambda()) return parseLambda();
     if (eat('throw')) {
       const start = tokens[pos - 1].start;
-      const expr = parseAssign();
+      const expr = parseExpr();
       return { kind: 'ThrowExpr', expr, start, end: expr.end };
     }
     const left = parseTernary();
     if (ASSIGN_OPS.has(peek().text)) {
       const op = next().text;
-      const right = parseAssign();
+      const right = parseExpr();
       return { kind: 'Assign', op, left, right, start: left.start, end: right.end };
     }
     return left;
@@ -1961,7 +1996,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
     if (eat('?')) {
       const whenTrue = parseExpr();
       expect(':');
-      const whenFalse = parseAssign();
+      const whenFalse = parseExpr();
       expr = { kind: 'Ternary', cond: expr, whenTrue, whenFalse, start: expr.start, end: whenFalse.end };
     }
     return expr;
@@ -1970,7 +2005,8 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
   function parseNullCoalesce(): Expr {
     let left = parseOr();
     while (eat('??')) {
-      const right = is('throw') ? parseAssign() : parseNullCoalesce();
+      const fallback: Expr = { kind: 'Literal', litKind: 'null', raw: '', start: peek().start, end: peek().start };
+      const right = enter(fallback, () => (is('throw') ? parseAssign() : parseNullCoalesce()));
       left = { kind: 'Binary', op: '??', left, right, start: left.start, end: right.end };
     }
     return left;
@@ -2177,18 +2213,19 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
 
   function parseUnary(): Expr {
     const start = peek().start;
+    const fallback = (): Expr => ({ kind: 'Literal', litKind: 'null', raw: '', start: peek().start, end: peek().start });
     if (
       is('await')
       && !ASSIGN_OPS.has(peek(1).text)
       && !['.', '?.', ')', ',', ';', ']', '}', '==', '!=', '&&', '||', '<', '>', '<=', '>=', '?', '??', ':', '[', '?[', '++', '--', 'as', 'is'].includes(peek(1).text)
     ) {
       next();
-      const expr = parseUnary();
+      const expr = enter(fallback(), () => parseUnary());
       return { kind: 'Await', expr, start, end: expr.end };
     }
     if (is('+') || is('-') || is('!') || is('~') || is('++') || is('--') || is('^') || is('&') || is('*') || is('ref')) {
       const op = next().text;
-      const operand = parseUnary();
+      const operand = enter(fallback(), () => parseUnary());
       return { kind: 'Unary', op, operand, prefix: true, start, end: operand.end };
     }
     // Cast `(Type)expr`
@@ -2196,7 +2233,7 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
       next(); // (
       const t = parseTypeRef();
       expect(')');
-      const expr = parseUnary();
+      const expr = enter(fallback(), () => parseUnary());
       return { kind: 'Cast', type: t.text, expr, start, end: expr.end };
     }
     return parsePostfix();

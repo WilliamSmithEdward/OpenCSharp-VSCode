@@ -1,14 +1,14 @@
 /**
  * VS Code Testing view controller for xUnit, NUnit, and MSTest via `dotnet test`.
  */
-import { execFile } from 'node:child_process';
-import { readFile, rm } from 'node:fs/promises';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { buildDotnetTestFilter, discoverTests, parseTrx } from './core/testrunner';
 import { splitCommandArgs } from './core/tools';
-import { activeFolder, dotnetEnvFor, ensureDotnetSdk } from './launchpad';
+import { activeFolder, dotnetEnvFor, ensureDotnetSdk, killProcessTree } from './launchpad';
 import { rangeOf, type Workspace } from './workspace';
 
 export interface TestingController {
@@ -18,8 +18,12 @@ export interface TestingController {
 
 export function registerTesting(workspace: Workspace): TestingController {
   const ctrl = vscode.tests.createTestController('opencsharp.tests', 'OpenCSharp Tests');
+  const activeChildren = new Set<ChildProcess>();
+  let disposed = false;
   let count = 0;
   let trxSeq = 0;
+  let lastSnapshot = '';
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
   const collectTargets = (request: vscode.TestRunRequest): vscode.TestItem[] => {
     const excluded = new Set(request.exclude ?? []);
@@ -34,23 +38,34 @@ export function registerTesting(workspace: Workspace): TestingController {
     return targets;
   };
 
-  const refresh = (): void => {
+  const refresh = (force = false): void => {
+    if (disposed) return;
+    const discovered: { uriStr: string; tests: ReturnType<typeof discoverTests> }[] = [];
+    const fpParts: string[] = [];
+    for (const info of workspace.index.files.values()) {
+      const tests = discoverTests(info);
+      if (tests.length === 0) continue;
+      discovered.push({ uriStr: info.uri, tests });
+      for (const t of tests) fpParts.push(`${info.uri}|${t.id}|${t.span.start}`);
+    }
+    const snapshot = fpParts.join('\n');
+    if (!force && snapshot === lastSnapshot) return;
+    lastSnapshot = snapshot;
+
     ctrl.items.replace([]);
     count = 0;
     const byClass = new Map<string, vscode.TestItem>();
 
-    for (const info of workspace.index.files.values()) {
-      const tests = discoverTests(info);
-      if (tests.length === 0) continue;
-      const uri = vscode.Uri.parse(info.uri);
-      const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === info.uri);
+    for (const { uriStr, tests } of discovered) {
+      const uri = vscode.Uri.parse(uriStr);
+      const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
       const docRef = openDoc ? workspace.doc(openDoc) : undefined;
 
       for (const t of tests) {
         let clsItem = byClass.get(t.className);
         if (!clsItem) {
           clsItem = ctrl.createTestItem(t.className, t.className.split('.').pop() ?? t.className, uri);
-          const classSym = workspace.index.byFqnAll(t.className).find((s) => s.uri === info.uri);
+          const classSym = workspace.index.byFqnAll(t.className).find((s) => s.uri === uriStr);
           if (docRef && classSym) clsItem.range = rangeOf(docRef, classSym.nameSpan);
           byClass.set(t.className, clsItem);
           ctrl.items.add(clsItem);
@@ -61,6 +76,15 @@ export function registerTesting(workspace: Workspace): TestingController {
         count++;
       }
     }
+  };
+
+  const scheduleRefresh = (): void => {
+    if (disposed) return;
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
+      refresh();
+    }, 200);
   };
 
   const resolveTestCwd = (targets: readonly vscode.TestItem[], folder: vscode.WorkspaceFolder): string => {
@@ -76,108 +100,105 @@ export function registerTesting(workspace: Workspace): TestingController {
 
   const runHandler = async (request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> => {
     const run = ctrl.createTestRun(request);
-    if (!vscode.workspace.isTrusted) {
-      run.appendOutput('Running .NET tests is disabled in untrusted workspaces.\r\n');
-      run.end();
-      return;
-    }
-
-    const targets = collectTargets(request);
-
-    for (const t of targets) run.started(t);
-
-    const folder = activeFolder();
-    if (!folder) {
-      run.end();
-      return;
-    }
-
-    const trxDir = tmpdir();
-    const trxName = `opencsharp-test-${Date.now()}-${++trxSeq}.trx`;
-    const trxPath = join(trxDir, trxName);
-    const cwd = resolveTestCwd(targets, folder);
-    const custom = vscode.workspace.getConfiguration('opencsharp', folder.uri).get<string>('test.command', '').trim();
-    let baseArgs: string[];
-    if (custom) {
-      baseArgs = splitCommandArgs(custom);
-    } else {
-      const sdk = await ensureDotnetSdk(folder.uri);
-      if (!sdk) {
-        run.appendOutput('.NET SDK was not found. Install the .NET SDK or configure opencsharp.dotnet.executable.\r\n');
-        run.end();
+    let trxDir: string | undefined;
+    try {
+      if (disposed || !vscode.workspace.isTrusted) {
+        run.appendOutput('Running .NET tests is disabled in untrusted workspaces.\r\n');
         return;
       }
-      baseArgs = [sdk.executable, 'test'];
-    }
-    if (baseArgs.length === 0) {
-      run.end();
-      return;
-    }
-    const args = [...baseArgs.slice(1), '--results-directory', trxDir, '--logger', `trx;LogFileName=${trxName}`];
-    if ((request.include || request.exclude?.length) && targets.length > 0) {
-      args.push('--filter', buildDotnetTestFilter(targets.map((t) => t.id)));
-    }
 
-    const extraEnv = dotnetEnvFor(baseArgs[0]);
-    await new Promise<void>((resolve) => {
-      let cancelSub: vscode.Disposable | undefined;
-      const child = execFile(
-        baseArgs[0],
-        args,
-        { cwd, maxBuffer: 8 * 1024 * 1024, env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
-        (err, stdout, stderr) => {
-          cancelSub?.dispose();
-          if (stdout) run.appendOutput(stdout.replace(/\r?\n/g, '\r\n'));
-          if (stderr) run.appendOutput(stderr.replace(/\r?\n/g, '\r\n'));
-          if (err && !stdout && !stderr) run.appendOutput(`${err.message}\r\n`);
-          resolve();
-        },
-      );
-      cancelSub = token.onCancellationRequested(() => child.kill());
-    });
+      const targets = collectTargets(request);
+      for (const t of targets) run.started(t);
 
-    if (token.isCancellationRequested) {
-      await rm(trxPath, { force: true }).catch(() => undefined);
-      run.end();
-      return;
-    }
+      const folder = activeFolder();
+      if (!folder || token.isCancellationRequested) return;
 
-    try {
-      const xml = await readFile(trxPath, 'utf8');
-      const results = parseTrx(xml);
-      for (const t of targets) {
-        let matches = results.filter((r) => {
-          const norm = r.testName.replace(/\+/g, '.');
-          return norm === t.id || norm.startsWith(`${t.id}(`);
-        });
-        if (matches.length === 0) {
-          const tail = t.id.split('.').slice(-2).join('.');
-          matches = results.filter((r) => {
-            const norm = r.testName.replace(/\+/g, '.');
-            return norm.endsWith(`.${tail}`) || norm.includes(`.${tail}(`);
-          });
+      const cwd = resolveTestCwd(targets, folder);
+      const custom = vscode.workspace.getConfiguration('opencsharp', folder.uri).get<string>('test.command', '').trim();
+      let baseArgs: string[];
+      if (custom) {
+        baseArgs = splitCommandArgs(custom);
+      } else {
+        const sdk = await ensureDotnetSdk(folder.uri);
+        if (!sdk) {
+          run.appendOutput('.NET SDK was not found. Install the .NET SDK or configure opencsharp.dotnet.executable.\r\n');
+          return;
         }
-        if (matches.length === 0) {
-          run.skipped(t);
-        } else {
-          const totalMs = matches.reduce((sum, r) => sum + r.durationMs, 0);
-          const failed = matches.find((r) => r.outcome === 'Failed');
-          if (failed) {
-            run.failed(t, new vscode.TestMessage(failed.message ?? 'Test failed'), totalMs);
-          } else if (matches.some((r) => r.outcome === 'Passed')) {
-            run.passed(t, totalMs);
-          } else {
+        baseArgs = [sdk.executable, 'test'];
+      }
+      if (baseArgs.length === 0 || disposed || token.isCancellationRequested) return;
+
+      // Dedicated per-run temp directory ensures both the `.trx` file and any companion VSTest attachment folders are cleaned up
+      trxDir = await mkdtemp(join(tmpdir(), 'opencsharp-test-'));
+      const trxName = `run-${++trxSeq}.trx`;
+      const trxPath = join(trxDir, trxName);
+      const args = [...baseArgs.slice(1), '--results-directory', trxDir, '--logger', `trx;LogFileName=${trxName}`];
+      if ((request.include || request.exclude?.length) && targets.length > 0) {
+        args.push('--filter', buildDotnetTestFilter(targets.map((t) => t.id)));
+      }
+
+      const extraEnv = dotnetEnvFor(baseArgs[0]);
+      await new Promise<void>((resolve) => {
+        if (disposed || token.isCancellationRequested) {
+          resolve();
+          return;
+        }
+        let cancelSub: vscode.Disposable | undefined;
+        const child = execFile(
+          baseArgs[0],
+          args,
+          { cwd, maxBuffer: 8 * 1024 * 1024, env: extraEnv ? { ...process.env, ...extraEnv } : process.env },
+          (err, stdout, stderr) => {
+            activeChildren.delete(child);
+            cancelSub?.dispose();
+            if (stdout) run.appendOutput(stdout.replace(/\r?\n/g, '\r\n'));
+            if (stderr) run.appendOutput(stderr.replace(/\r?\n/g, '\r\n'));
+            if (err && !stdout && !stderr) run.appendOutput(`${err.message}\r\n`);
+            resolve();
+          },
+        );
+        activeChildren.add(child);
+        cancelSub = token.onCancellationRequested(() => killProcessTree(child));
+      });
+
+      if (disposed || token.isCancellationRequested) return;
+
+      try {
+        const xml = await readFile(trxPath, 'utf8');
+        const results = parseTrx(xml);
+        for (const t of targets) {
+          let matches = results.filter((r) => {
+            const norm = r.testName.replace(/\+/g, '.');
+            return norm === t.id || norm.startsWith(`${t.id}(`);
+          });
+          if (matches.length === 0) {
+            const tail = t.id.split('.').slice(-2).join('.');
+            matches = results.filter((r) => {
+              const norm = r.testName.replace(/\+/g, '.');
+              return norm.endsWith(`.${tail}`) || norm.includes(`.${tail}(`);
+            });
+          }
+          if (matches.length === 0) {
             run.skipped(t);
+          } else {
+            const totalMs = matches.reduce((sum, r) => sum + r.durationMs, 0);
+            const failed = matches.find((r) => r.outcome === 'Failed');
+            if (failed) {
+              run.failed(t, new vscode.TestMessage(failed.message ?? 'Test failed'), totalMs);
+            } else if (matches.some((r) => r.outcome === 'Passed')) {
+              run.passed(t, totalMs);
+            } else {
+              run.skipped(t);
+            }
           }
         }
+      } catch {
+        for (const t of targets) run.errored(t, new vscode.TestMessage('No TRX test report was produced.'));
       }
-    } catch {
-      for (const t of targets) run.errored(t, new vscode.TestMessage('No TRX test report was produced.'));
     } finally {
-      await rm(trxPath, { force: true }).catch(() => undefined);
+      if (trxDir) await rm(trxDir, { recursive: true, force: true }).catch(() => undefined);
+      run.end();
     }
-
-    run.end();
   };
 
   const debugHandler = async (request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> => {
@@ -205,19 +226,30 @@ export function registerTesting(workspace: Workspace): TestingController {
     }
   };
 
-  ctrl.createRunProfile('Run', vscode.TestRunProfileKind.Run, runHandler, true);
-  ctrl.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, debugHandler, false);
-  refresh();
+  const runProfile = ctrl.createRunProfile('Run', vscode.TestRunProfileKind.Run, runHandler, true);
+  const debugProfile = ctrl.createRunProfile('Debug', vscode.TestRunProfileKind.Debug, debugHandler, false);
+  refresh(true);
 
   return {
     disposables: [
       ctrl,
-      workspace.onDidChange(refresh),
-      workspace.onDidChangeDeclarations(refresh),
+      runProfile,
+      debugProfile,
+      new vscode.Disposable(() => {
+        disposed = true;
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = undefined;
+        }
+        for (const c of activeChildren) killProcessTree(c);
+        activeChildren.clear();
+      }),
+      workspace.onDidChange(() => refresh()),
+      workspace.onDidChangeDeclarations(scheduleRefresh),
       vscode.workspace.onDidOpenTextDocument((doc) => {
         if (doc.languageId === 'csharp') {
           const info = workspace.index.files.get(doc.uri.toString());
-          if (info && discoverTests(info).length > 0) refresh();
+          if (info && discoverTests(info).length > 0) refresh(true);
         }
       }),
     ],

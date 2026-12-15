@@ -31,8 +31,16 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
   const ensure = (idx: number): ProfileFunc => {
     let f = stats.get(idx);
     if (!f) {
-      const fr = frames[idx] ?? {};
-      f = { name: fr.name ?? `frame#${idx}`, file: fr.file, line: fr.line, selfMs: 0, inclusiveMs: 0, calls: 0 };
+      const rawFr = frames[idx];
+      const fr = rawFr && typeof rawFr === 'object' ? rawFr : {};
+      f = {
+        name: typeof fr.name === 'string' && fr.name ? fr.name : `frame#${idx}`,
+        file: typeof fr.file === 'string' ? fr.file : undefined,
+        line: typeof fr.line === 'number' && Number.isFinite(fr.line) ? fr.line : undefined,
+        selfMs: 0,
+        inclusiveMs: 0,
+        calls: 0,
+      };
       stats.set(idx, f);
     }
     return f;
@@ -44,14 +52,20 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
   let totalMs = 0;
   if (profile.type === 'sampled' && Array.isArray(profile.samples) && Array.isArray(profile.weights)) {
     for (let i = 0; i < profile.samples.length; i++) {
-      const stack: number[] = profile.samples[i] ?? [];
+      const rawStack = profile.samples[i];
+      const stack: number[] = Array.isArray(rawStack) ? rawStack : [];
       const w = Number(profile.weights[i] ?? 0) * toMs;
+      if (!Number.isFinite(w)) continue;
       totalMs += w;
       if (stack.length > 0) {
-        const top = ensure(stack[stack.length - 1]);
-        top.selfMs += w;
+        const topIdx = stack[stack.length - 1];
+        if (typeof topIdx === 'number' && Number.isFinite(topIdx)) {
+          const top = ensure(topIdx);
+          top.selfMs += w;
+        }
         const seen = new Set<number>();
         for (const fIdx of stack) {
+          if (typeof fIdx !== 'number' || !Number.isFinite(fIdx)) continue;
           if (!seen.has(fIdx)) {
             seen.add(fIdx);
             const fn = ensure(fIdx);
@@ -66,16 +80,17 @@ export function parseSpeedscope(jsonText: string): ParsedProfile | undefined {
     let minAt = Infinity;
     let maxAt = -Infinity;
     for (const ev of profile.events) {
+      if (!ev || typeof ev !== 'object') continue;
       const atMs = Number(ev.at ?? 0) * toMs;
       if (Number.isFinite(atMs)) {
         if (atMs < minAt) minAt = atMs;
         if (atMs > maxAt) maxAt = atMs;
       }
-      if (ev.type === 'O') {
+      if (ev.type === 'O' && typeof ev.frame === 'number' && Number.isFinite(ev.frame)) {
         stack.push({ idx: ev.frame, at: atMs, childMs: 0 });
       } else if (ev.type === 'C' && stack.length > 0) {
         const top = stack.pop()!;
-        const dur = Math.max(0, atMs - top.at);
+        const dur = Math.max(0, Number.isFinite(atMs) && Number.isFinite(top.at) ? atMs - top.at : 0);
         const fn = ensure(top.idx);
         fn.inclusiveMs += dur;
         fn.selfMs += Math.max(0, dur - top.childMs);

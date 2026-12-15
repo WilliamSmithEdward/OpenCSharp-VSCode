@@ -182,6 +182,10 @@ export function unusedUsingTargets(doc: Doc, service: Service): Set<string> {
 }
 
 export function codeActions(doc: Doc, range: Span, service: Service, diagnosticCodes: readonly string[] = []): Action[] {
+  const len = doc.src.length;
+  const clampedStart = Math.max(0, Math.min(range.start, len));
+  const clampedEnd = Math.max(clampedStart, Math.min(range.end, len));
+  range = { start: clampedStart, end: clampedEnd };
   const actions: Action[] = [];
   const path = pathAt(doc.ast, range.start);
 

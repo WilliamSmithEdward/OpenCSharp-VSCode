@@ -142,6 +142,7 @@ export class Workspace implements vscode.Disposable {
   private readonly reads = new Map<string, number>();
   private readonly excludes = new Map<string, GlobMatcher[]>();
   private readonly propsFiles = new Map<string, { dir: string; props: BuildProps }>();
+  private projDirCache?: { proj: CsProjInfo; dir: string; normDir: string }[];
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
   private readonly declChanged = new vscode.EventEmitter<string>();
@@ -260,6 +261,7 @@ export class Workspace implements vscode.Disposable {
       projWatcher.onDidCreate(onProj),
       projWatcher.onDidDelete((uri) => {
         this.index.deleteProject(uri.toString());
+        this.projDirCache = undefined;
         this.pruneNugetStubs();
         fireChanged();
       }),
@@ -336,6 +338,7 @@ export class Workspace implements vscode.Disposable {
     this.reads.clear();
     this.excludes.clear();
     this.propsFiles.clear();
+    this.projDirCache = undefined;
     this.index.clear();
   }
 
@@ -385,12 +388,29 @@ export class Workspace implements vscode.Disposable {
     return [...tfms];
   }
 
+  private normalizePath(p: string): string {
+    const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? s.toLowerCase() : s;
+  }
+
+  private projectDirs(): readonly { proj: CsProjInfo; dir: string; normDir: string }[] {
+    if (!this.projDirCache) {
+      const list: { proj: CsProjInfo; dir: string; normDir: string }[] = [];
+      for (const proj of this.index.projects.values()) {
+        const dir = dirname(vscode.Uri.parse(proj.uri).fsPath);
+        list.push({ proj, dir, normDir: this.normalizePath(dir) });
+      }
+      this.projDirCache = list;
+    }
+    return this.projDirCache;
+  }
+
   /** All runnable (executable/web/worker) `.csproj` projects in the workspace. */
   runnableProjects(): { proj: CsProjInfo; dir: string }[] {
     const out: { proj: CsProjInfo; dir: string }[] = [];
-    for (const proj of this.index.projects.values()) {
-      if (isRunnableProject(proj)) {
-        out.push({ proj, dir: dirname(vscode.Uri.parse(proj.uri).fsPath) });
+    for (const entry of this.projectDirs()) {
+      if (isRunnableProject(entry.proj)) {
+        out.push({ proj: entry.proj, dir: entry.dir });
       }
     }
     return out.sort((a, b) => a.proj.name.localeCompare(b.proj.name));
@@ -399,10 +419,8 @@ export class Workspace implements vscode.Disposable {
   /** Returns the explicit Startup Project, or the sole runnable project if unambiguous. */
   startupProject(): { proj: CsProjInfo; dir: string } | undefined {
     if (this.startupProjectUri) {
-      const explicit = this.index.projects.get(this.startupProjectUri);
-      if (explicit) {
-        return { proj: explicit, dir: dirname(vscode.Uri.parse(explicit.uri).fsPath) };
-      }
+      const explicit = this.projectDirs().find((e) => e.proj.uri === this.startupProjectUri);
+      if (explicit) return { proj: explicit.proj, dir: explicit.dir };
     }
     const runnable = this.runnableProjects();
     return runnable.length === 1 ? runnable[0] : undefined;
@@ -420,18 +438,14 @@ export class Workspace implements vscode.Disposable {
 
   /** Finds the nearest enclosing `.csproj` for a given file or folder URI (longest directory prefix match). */
   projectFor(uri: vscode.Uri): { proj: CsProjInfo; dir: string } | undefined {
-    const norm = (p: string): string => {
-      const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
-      return process.platform === 'win32' ? s.toLowerCase() : s;
-    };
-    const target = norm(uri.fsPath || uri.path);
+    const dirs = this.projectDirs();
+    if (dirs.length === 0) return undefined;
+    const target = this.normalizePath(uri.fsPath || uri.path);
     let best: { proj: CsProjInfo; dir: string; len: number } | undefined;
-    for (const proj of this.index.projects.values()) {
-      const rawDir = dirname(vscode.Uri.parse(proj.uri).fsPath);
-      const dir = norm(rawDir);
-      if (target === dir || target.startsWith(`${dir}/`)) {
-        if (!best || dir.length > best.len) {
-          best = { proj, dir: rawDir, len: dir.length };
+    for (const entry of dirs) {
+      if (target === entry.normDir || target.startsWith(`${entry.normDir}/`)) {
+        if (!best || entry.normDir.length > best.len) {
+          best = { proj: entry.proj, dir: entry.dir, len: entry.normDir.length };
         }
       }
     }
@@ -592,6 +606,7 @@ export class Workspace implements vscode.Disposable {
       const text = decodeSource(bytes);
       const proj = parseCsProj(text, uri.toString(), basename(uri.fsPath || uri.path), this.inheritedPropsFor(uri));
       this.index.setProject(proj);
+      this.projDirCache = undefined;
       if (!this.activeTfm && proj.targetFramework) {
         this.activeTfm = proj.targetFramework;
       }
@@ -738,7 +753,10 @@ export class Workspace implements vscode.Disposable {
       if (aborted()) return;
       const liveProjs = new Set(projUris.map((u) => u.toString()));
       for (const projUri of [...this.index.projects.keys()]) {
-        if (!liveProjs.has(projUri)) this.index.deleteProject(projUri);
+        if (!liveProjs.has(projUri)) {
+          this.index.deleteProject(projUri);
+          this.projDirCache = undefined;
+        }
       }
       await Promise.all(projUris.map((u) => this.indexProject(u)));
       if (aborted()) return;

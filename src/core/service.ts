@@ -435,10 +435,18 @@ function fuzzyMatch(query: string, target: string): boolean {
   return qi === q.length;
 }
 
+function clampOffset(src: string, offset: number): number {
+  return offset <= 0 ? 0 : offset >= src.length ? src.length : offset;
+}
+
+const MAX_COMPLETIONS = 500;
+const MAX_INLAY_HINTS = 500;
+
 export class Service {
   constructor(readonly index: Index) {}
 
   enclosingContext(doc: Doc, offset: number): { ns?: string; type?: TypeDecl; method?: MethodDecl | Decl; path: Node[] } {
+    offset = clampOffset(doc.src, offset);
     const path = pathAt(doc.ast, offset);
     let ns: string | undefined;
     let type: TypeDecl | undefined;
@@ -454,6 +462,7 @@ export class Service {
 
   /** Collects all local variables, parameters, foreach/catch/pattern variables in scope at `offset`. */
   localsAt(doc: Doc, offset: number): Map<string, LocalBinding> {
+    offset = clampOffset(doc.src, offset);
     const locals = new Map<string, LocalBinding>();
     const ctx = this.enclosingContext(doc, offset);
 
@@ -1115,6 +1124,7 @@ export class Service {
 
   /** Resolves the symbol or local binding under `offset`. */
   resolve(doc: Doc, offset: number, scopeLocalsCache?: Map<number, Map<string, LocalBinding>>): { sym?: Sym; local?: LocalBinding; span: Span } | undefined {
+    offset = clampOffset(doc.src, offset);
     const ctx = this.enclosingContext(doc, offset);
     let cachedLocals: Map<string, LocalBinding> | undefined;
     const getLocals = (): Map<string, LocalBinding> => {
@@ -1333,6 +1343,7 @@ export class Service {
   }
 
   complete(doc: Doc, offset: number): CompletionEntry[] {
+    offset = clampOffset(doc.src, offset);
     const ctx = this.enclosingContext(doc, offset);
     const locals = this.localsAt(doc, offset);
     const out: CompletionEntry[] = [];
@@ -1419,6 +1430,7 @@ export class Service {
           const { typeSym, args } = this.resolveReceiverType(recvType, doc.info, ctx.ns);
           if (typeSym) {
             for (const m of this.index.membersOf(typeSym)) {
+              if (out.length >= MAX_COMPLETIONS) break;
               if (m.kind === 'constructor') continue;
               if (prefix && !m.name.toLowerCase().startsWith(prefix)) continue;
               if (seen.has(m.name)) continue;
@@ -1516,6 +1528,7 @@ export class Service {
               if (init.kind === 'Assign' && init.left.kind === 'Ident') assigned.add(init.left.name);
             }
             for (const m of this.index.membersOf(typeSym, false)) {
+              if (out.length >= MAX_COMPLETIONS) break;
               if (m.kind !== 'property' && m.kind !== 'field') continue;
               if (m.modifiers.includes('static') || m.modifiers.includes('const')) continue;
               if (assigned.has(m.name)) continue;
@@ -1576,6 +1589,7 @@ export class Service {
       const owner = this.resolveEnclosingType(doc, ctx.type, ctx.ns);
       if (owner) {
         for (const m of this.index.membersOf(owner, false)) {
+          if (out.length >= MAX_COMPLETIONS) break;
           if (m.kind === 'constructor') continue;
           if (prefix && !m.name.toLowerCase().startsWith(prefix)) continue;
           if (seen.has(m.name)) continue;
@@ -1594,7 +1608,9 @@ export class Service {
 
     // Static members imported via `using static`
     for (const { typeSym, args } of this.staticUsingTypes(doc, ctx.ns)) {
+      if (out.length >= MAX_COMPLETIONS) break;
       for (const m of this.index.membersOf(typeSym, false)) {
+        if (out.length >= MAX_COMPLETIONS) break;
         if (m.kind === 'constructor') continue;
         if (!m.modifiers.includes('static') && m.kind !== 'const' && m.kind !== 'enumMember') continue;
         if (prefix && !m.name.toLowerCase().startsWith(prefix)) continue;
@@ -1622,25 +1638,28 @@ export class Service {
       'System.Threading.Tasks',
     ]);
     const firstCh = prefix[0];
-    const candidates = [
-      ...this.index.workspaceTypeCandidates(firstCh),
-      ...this.index.globalCandidates(firstCh),
+    const buckets = [
+      this.index.workspaceTypeCandidates(firstCh),
+      this.index.globalCandidates(firstCh),
     ];
-    for (const sym of candidates) {
-      if (prefix && !sym.name.toLowerCase().startsWith(prefix)) continue;
-      if (seen.has(sym.fqn)) continue;
-      seen.add(sym.fqn);
-      const needsUsing = sym.namespace && !importedNs.has(sym.namespace);
-      out.push({
-        label: sym.name,
-        kind: this.mapSymKind(sym.kind),
-        detail: needsUsing ? `${sym.namespace} (auto-using)` : sym.fqn,
-        doc: sym.doc?.summary,
-        autoUsing: needsUsing ? sym.namespace : undefined,
-        deprecated: sym.deprecated,
-        sortText: `${needsUsing ? '4' : '3'}_${sym.name}`,
-      });
+    for (const bucket of buckets) {
       if (out.length >= 150) break;
+      for (const sym of bucket) {
+        if (prefix && !sym.name.toLowerCase().startsWith(prefix)) continue;
+        if (seen.has(sym.fqn)) continue;
+        seen.add(sym.fqn);
+        const needsUsing = sym.namespace && !importedNs.has(sym.namespace);
+        out.push({
+          label: sym.name,
+          kind: this.mapSymKind(sym.kind),
+          detail: needsUsing ? `${sym.namespace} (auto-using)` : sym.fqn,
+          doc: sym.doc?.summary,
+          autoUsing: needsUsing ? sym.namespace : undefined,
+          deprecated: sym.deprecated,
+          sortText: `${needsUsing ? '4' : '3'}_${sym.name}`,
+        });
+        if (out.length >= 150) break;
+      }
     }
 
     // Keywords
@@ -1713,6 +1732,7 @@ export class Service {
   }
 
   signatureHelp(doc: Doc, offset: number): SignatureHelpResult | undefined {
+    offset = clampOffset(doc.src, offset);
     const ctx = this.enclosingContext(doc, offset);
     const locals = this.localsAt(doc, offset);
 
@@ -1796,6 +1816,7 @@ export class Service {
   }
 
   typeDefinition(doc: Doc, offset: number): LocationHit[] {
+    offset = clampOffset(doc.src, offset);
     const ctx = this.enclosingContext(doc, offset);
     const res = this.resolve(doc, offset);
     const typeName = res?.local?.type ?? res?.sym?.type;
@@ -1828,6 +1849,7 @@ export class Service {
   }
 
   highlights(doc: Doc, offset: number): HighlightHit[] {
+    offset = clampOffset(doc.src, offset);
     const res = this.resolve(doc, offset);
     if (!res) return [];
     const targetName = res.local?.name ?? res.sym?.name;
@@ -2049,8 +2071,15 @@ export class Service {
   }
 
   workspaceSymbols(query: string): Sym[] {
+    const LIMIT = 200;
+    const COMPACT_AT = 1000;
     const q = query.trim().toLowerCase();
     const scored: { sym: Sym; score: number }[] = [];
+    let cutoff: { sym: Sym; score: number } | undefined;
+    const cmp = (a: { sym: Sym; score: number }, b: { sym: Sym; score: number }): number =>
+      b.score - a.score
+      || a.sym.name.length - b.sym.name.length
+      || (a.sym.name < b.sym.name ? -1 : a.sym.name > b.sym.name ? 1 : 0);
     const isTypeKind = (k: SymKind) =>
       k === 'class' || k === 'struct' || k === 'interface' || k === 'enum' || k === 'record' || k === 'delegate';
     const scoreSym = (sym: Sym): number => {
@@ -2069,7 +2098,23 @@ export class Service {
     };
     const visit = (sym: Sym): void => {
       const sc = scoreSym(sym);
-      if (sc > 0) scored.push({ sym, score: sc });
+      if (sc > 0) {
+        const dominated = cutoff !== undefined && (
+          sc < cutoff.score
+          || (sc === cutoff.score && (
+            sym.name.length > cutoff.sym.name.length
+            || (sym.name.length === cutoff.sym.name.length && sym.name >= cutoff.sym.name)
+          ))
+        );
+        if (!dominated) {
+          scored.push({ sym, score: sc });
+          if (scored.length >= COMPACT_AT) {
+            scored.sort(cmp);
+            scored.length = LIMIT;
+            cutoff = scored[LIMIT - 1];
+          }
+        }
+      }
       if (sym.members) {
         for (const m of sym.members) visit(m);
       }
@@ -2077,10 +2122,10 @@ export class Service {
     for (const file of this.index.files.values()) {
       if (file.isStub) continue;
       for (const s of file.symbols) visit(s);
-      if (!q && scored.length >= 200) break;
+      if (!q && scored.length >= LIMIT) break;
     }
-    scored.sort((a, b) => b.score - a.score || a.sym.name.length - b.sym.name.length || a.sym.name.localeCompare(b.sym.name));
-    return scored.slice(0, 200).map((e) => e.sym);
+    scored.sort(cmp);
+    return scored.slice(0, LIMIT).map((e) => e.sym);
   }
 
   semanticTokens(doc: Doc, range?: Span): SemanticTokenEntry[] {
@@ -2182,6 +2227,7 @@ export class Service {
     };
 
     walk(doc.ast, (n) => {
+      if (hints.length >= MAX_INLAY_HINTS) return false;
       if (range && (n.end < range.start || n.start > range.end)) return false;
       if (opts.varTypes && n.kind === 'LocalVar' && n.type === 'var' && n.typeSpan && inRange(n.typeSpan.end)) {
         const d = n.decls[0];
@@ -2193,6 +2239,7 @@ export class Service {
           }
         }
       }
+      if (hints.length >= MAX_INLAY_HINTS) return false;
       if (opts.varTypes && n.kind === 'ForEach' && n.type === 'var' && inRange(n.varSpan.end)) {
         const { ctx, locals } = getScope(n.start);
         const elemTy = elementTypeOf(this.inferExprType(doc, n.iterable, locals, ctx.type, ctx.ns));
@@ -2200,10 +2247,29 @@ export class Service {
           hints.push({ offset: n.varSpan.end, label: `: ${elemTy}`, kind: 'type' });
         }
       }
+      if (hints.length >= MAX_INLAY_HINTS) return false;
       if (opts.returnTypes && n.kind === 'Lambda' && n.body.kind !== 'Block' && inRange(n.start)) {
-        const ctx = this.enclosingContext(doc, n.body.start);
-        const locals = this.localsAt(doc, n.body.start);
-        const retTy = this.inferExprType(doc, n.body, locals, ctx.type, ctx.ns);
+        const { locals: baseLocals } = getScope(n.start);
+        const lamCtx = this.enclosingContext(doc, n.body.start);
+        const locals = new Map(baseLocals);
+        for (let pi = 0; pi < lamCtx.path.length; pi++) {
+          const anc = lamCtx.path[pi];
+          if (anc.kind === 'Lambda') {
+            const inferred = anc.params.some((p) => !p.type) ? this.inferLambdaParamTypes(doc, lamCtx, pi, locals) : undefined;
+            for (let k = 0; k < anc.params.length; k++) {
+              const p = anc.params[k];
+              locals.set(p.name, { name: p.name, type: p.type ?? inferred?.[k], span: p.nameSpan, kind: 'lambdaParam' });
+            }
+          } else if (anc.kind === 'ForEach') {
+            let ty: string | undefined = anc.type === 'var' ? undefined : anc.type;
+            if (!ty) ty = elementTypeOf(this.inferExprType(doc, anc.iterable, locals, lamCtx.type, lamCtx.ns));
+            locals.set(anc.varName, { name: anc.varName, type: ty, span: anc.varSpan, kind: 'foreach' });
+          } else if (anc.kind === 'Query') {
+            const srcTy = this.inferExprType(doc, anc.source, locals, lamCtx.type, lamCtx.ns);
+            locals.set(anc.rangeVar, { name: anc.rangeVar, type: elementTypeOf(srcTy), span: anc.rangeVarSpan, kind: 'foreach' });
+          }
+        }
+        const retTy = this.inferExprType(doc, n.body, locals, lamCtx.type, lamCtx.ns);
         if (retTy) {
           const arrowIdx = doc.src.indexOf('=>', n.start);
           if (arrowIdx >= n.start && arrowIdx < n.body.start) {
@@ -2211,6 +2277,7 @@ export class Service {
           }
         }
       }
+      if (hints.length >= MAX_INLAY_HINTS) return false;
       if (opts.parameterNames !== 'none' && n.kind === 'Call' && n.args.length > 0 && inRange(n.start)) {
         const { ctx, locals } = getScope(n.start);
         const callees = this.resolveCallees(doc, n, locals, ctx.type, ctx.ns);
@@ -2218,6 +2285,7 @@ export class Service {
         const ps = sym ? effectiveParams(sym) : undefined;
         if (ps && ps.length > 0) {
           for (let i = 0; i < Math.min(n.args.length, ps.length); i++) {
+            if (hints.length >= MAX_INLAY_HINTS) break;
             const arg = n.args[i];
             if (arg.name) break;
             const isLiteralLike = arg.expr.kind === 'Literal'

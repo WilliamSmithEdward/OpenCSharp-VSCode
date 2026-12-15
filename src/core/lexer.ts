@@ -92,9 +92,27 @@ const TWO_CHAR_PUNCT = new Set([
   '<=', '>=', '<<', '>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '->',
 ]);
 
+function stripBlockComments(s: string): string {
+  if (!s.includes('/*')) return s;
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const open = s.indexOf('/*', i);
+    if (open < 0) {
+      out += s.slice(i);
+      break;
+    }
+    out += s.slice(i, open) + ' ';
+    const close = s.indexOf('*/', open + 2);
+    if (close < 0) break;
+    i = close + 2;
+  }
+  return out;
+}
+
 /** Evaluates a C# preprocessor boolean expression (`NET8_0_OR_GREATER && !NETFRAMEWORK`). */
 export function evalPreprocessorExpr(expr: string, defines: ReadonlySet<string>): boolean {
-  const clean = expr.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/.*$/, '').trim();
+  const clean = stripBlockComments(expr).replace(/\/\/.*$/, '').trim();
   if (!clean) return false;
   const parts: string[] = [];
   for (const m of clean.matchAll(/&&|\|\||==|!=|[!()]|[A-Za-z_][A-Za-z0-9_]*/g)) {

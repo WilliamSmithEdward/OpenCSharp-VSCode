@@ -339,6 +339,7 @@ export function killProcessTree(child: ChildProcess | undefined): void {
   } catch { /* already exited */ }
 }
 
+const MAX_LOOSE_RUN_DIRS = 16;
 const looseRunDirs = new Map<string, string>();
 
 /** Removes all ephemeral loose-file run directories created during this session. */
@@ -353,9 +354,20 @@ export function cleanupLooseRunDirs(): void {
 
 async function ensureLooseRunDir(key: string): Promise<string> {
   const existing = looseRunDirs.get(key);
-  if (existing) return existing;
+  if (existing) {
+    // Refresh LRU position so recently used scripts stay cached
+    looseRunDirs.delete(key);
+    looseRunDirs.set(key, existing);
+    return existing;
+  }
   const dir = await mkdtemp(join(tmpdir(), 'opencsharp-run-'));
   looseRunDirs.set(key, dir);
+  while (looseRunDirs.size > MAX_LOOSE_RUN_DIRS) {
+    const oldest = looseRunDirs.entries().next().value;
+    if (!oldest) break;
+    looseRunDirs.delete(oldest[0]);
+    void rm(oldest[1], { recursive: true, force: true }).catch(() => undefined);
+  }
   return dir;
 }
 
@@ -380,7 +392,7 @@ export async function prepareLooseFileRun(
   const key = isFile ? doc.uri.fsPath : doc.uri.toString();
   const tempDir = await ensureLooseRunDir(key);
 
-  const hasFileDirectives = /^#:/m.test(sourceText);
+  const hasFileDirectives = /^#:/m.test(sourceText.slice(0, 4096));
   let compileTarget: string;
   if (!isFile || hasFileDirectives) {
     const mirrorPath = join(tempDir, 'Program.cs');
@@ -761,7 +773,8 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       const sdk = await ensureDotnetSdk(activeFolder()?.uri);
       if (!sdk) return;
       await saveDirtyCSharpFiles();
-      const hasFileDirectives = /^#:/m.test(ed.document.getText());
+      const headerText = ed.document.getText(new vscode.Range(0, 0, Math.min(ed.document.lineCount, 64), 0));
+      const hasFileDirectives = /^#:/m.test(headerText);
       const nearest = ed.document.uri.scheme === 'file' ? workspace.projectFor(ed.document.uri) : undefined;
       if (nearest && !hasFileDirectives && isRunnableProject(nearest.proj)) {
         const csprojPath = vscode.Uri.parse(nearest.proj.uri).fsPath;

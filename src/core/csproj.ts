@@ -1,6 +1,10 @@
 /**
  * Zero-dependency parser for `.csproj`, `.sln`, and `.slnx` project/solution files.
  */
+import { detach, detachOpt } from './symbols';
+
+const MAX_PROP_LEN = 4096;
+const MAX_TFM_MAJOR = 100;
 export interface PackageRef {
   name: string;
   version?: string;
@@ -41,12 +45,23 @@ export interface BuildProps {
   defineConstants: string[];
 }
 
-function lineAt(src: string, offset: number): number {
-  let line = 0;
-  for (let i = 0; i < offset && i < src.length; i++) {
-    if (src.charCodeAt(i) === 10) line++;
+function buildLineStarts(src: string): number[] {
+  const starts = [0];
+  for (let i = src.indexOf('\n'); i >= 0; i = src.indexOf('\n', i + 1)) {
+    starts.push(i + 1);
   }
-  return line;
+  return starts;
+}
+
+function lineAt(starts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
 }
 
 const FIRST_TAG_RES = {
@@ -90,22 +105,53 @@ function stripXmlComments(src: string): string {
 
 function expandProps(raw: string | undefined, props: Readonly<Record<string, string>>): string | undefined {
   if (!raw || !raw.includes('$(')) return raw;
-  let cur = raw;
+  let cur = raw.length > MAX_PROP_LEN ? raw.slice(0, MAX_PROP_LEN) : raw;
   for (let pass = 0; pass < 3 && cur.includes('$('); pass++) {
+    let added = 0;
+    let overflow = false;
     const next = cur.replace(/\$\(([A-Za-z_][A-Za-z0-9_]*)\)/g, (m, k: string) => {
+      if (overflow) return '';
       const val = props[k] ?? props[k.toLowerCase()];
-      return val !== undefined ? val : m;
+      const rep = val !== undefined ? val : m;
+      added += rep.length;
+      if (added > MAX_PROP_LEN) {
+        overflow = true;
+        return '';
+      }
+      return rep;
     });
+    if (overflow || next.length > MAX_PROP_LEN) return raw.slice(0, MAX_PROP_LEN);
     if (next === cur) break;
     cur = next;
   }
   return cur;
 }
 
+/** Linear-time scanner for opening `<tag ...>` / `<tag .../>` attribute slices (avoids quadratic `[^>]*` backtracking). */
+function findOpenTagAttrs(xml: string, lower: string, tagName: string, limit: number): { attrs: string; index: number }[] {
+  const out: { attrs: string; index: number }[] = [];
+  const needle = `<${tagName.toLowerCase()}`;
+  let pos = 0;
+  while (pos < xml.length && out.length < limit) {
+    const start = lower.indexOf(needle, pos);
+    if (start < 0) break;
+    const afterName = start + needle.length;
+    if (afterName < xml.length && !/[\s/>]/.test(xml[afterName])) {
+      pos = afterName;
+      continue;
+    }
+    const gt = xml.indexOf('>', afterName);
+    if (gt < 0) break;
+    const end = gt > afterName && xml[gt - 1] === '/' ? gt - 1 : gt;
+    out.push({ attrs: xml.slice(afterName, end), index: start });
+    pos = gt + 1;
+  }
+  return out;
+}
+
 /** Linear-time scanner for `<tag .../>` or `<tag ...>...</tag>` elements (avoids quadratic regex backtracking on malformed XML). */
-function scanXmlElements(xml: string, tagName: string): { attrs: string; body: string; index: number }[] {
+function scanXmlElements(xml: string, lower: string, tagName: string): { attrs: string; body: string; index: number }[] {
   const out: { attrs: string; body: string; index: number }[] = [];
-  const lower = xml.toLowerCase();
   const openNeedle = `<${tagName.toLowerCase()}`;
   const closeNeedle = `</${tagName.toLowerCase()}>`;
   let pos = 0;
@@ -134,16 +180,16 @@ function scanXmlElements(xml: string, tagName: string): { attrs: string; body: s
   return out;
 }
 
-function extractDefines(clean: string, props: Readonly<Record<string, string>>, base?: readonly string[]): string[] {
+function extractDefines(clean: string, lower: string, props: Readonly<Record<string, string>>, base?: readonly string[]): string[] {
   const defineSet = new Set<string>(base ?? []);
-  for (const pg of scanXmlElements(clean, 'PropertyGroup')) {
+  for (const pg of scanXmlElements(clean, lower, 'PropertyGroup')) {
     if (/\bCondition\s*=/i.test(pg.attrs)) continue;
     for (const m of pg.body.matchAll(/<DefineConstants\b([^>]*)>([^<]*)<\/DefineConstants>/gi)) {
       if (/\bCondition\s*=/i.test(m[1])) continue;
       const expanded = expandProps(m[2], props) ?? m[2];
       for (const part of expanded.split(/[;,\s]+/)) {
         const sym = part.trim();
-        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(sym)) defineSet.add(sym);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(sym)) defineSet.add(detach(sym));
       }
     }
   }
@@ -153,38 +199,41 @@ function extractDefines(clean: string, props: Readonly<Record<string, string>>, 
 /** Parses `Directory.Build.props` and `Directory.Packages.props` for inherited MSBuild properties and Central Package Management versions. */
 export function parseBuildProps(src: string): BuildProps {
   const clean = stripXmlComments(src);
-  const properties: Record<string, string> = {};
-  for (const pg of scanXmlElements(clean, 'PropertyGroup')) {
+  const lower = clean.toLowerCase();
+  const properties: Record<string, string> = Object.create(null);
+  for (const pg of scanXmlElements(clean, lower, 'PropertyGroup')) {
     if (/\bCondition\s*=/i.test(pg.attrs)) continue;
     for (const m of pg.body.matchAll(/<([A-Za-z_][A-Za-z0-9_]*)\b([^>]*)>([^<]*)<\/\1>/g)) {
       if (/\bCondition\s*=/i.test(m[2])) continue;
       const val = m[3].trim();
-      if (val) {
-        properties[m[1]] = val;
-        properties[m[1].toLowerCase()] = val;
+      if (val && val.length <= MAX_PROP_LEN) {
+        const key = detach(m[1]);
+        const safeVal = detach(val);
+        properties[key] = safeVal;
+        properties[key.toLowerCase()] = safeVal;
       }
     }
   }
-  const packageVersions: Record<string, string> = {};
-  for (const m of clean.matchAll(/<PackageVersion\b([^>]*)\/?>/gi)) {
-    const attrs = m[1];
+  const packageVersions: Record<string, string> = Object.create(null);
+  for (const { attrs } of findOpenTagAttrs(clean, lower, 'PackageVersion', 4000)) {
     const inc = /\bInclude\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
     const ver = /\bVersion\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
     if (inc && ver) {
-      packageVersions[inc.toLowerCase()] = expandProps(ver, properties) ?? ver;
+      const resolved = expandProps(ver, properties) ?? ver;
+      packageVersions[detach(inc.toLowerCase())] = detach(resolved);
     }
   }
   return {
     properties,
     packageVersions,
-    defineConstants: extractDefines(clean, properties),
+    defineConstants: extractDefines(clean, lower, properties),
   };
 }
 
 /** Merges multiple `BuildProps` from outermost ancestor directory to nearest directory. */
 export function mergeBuildProps(layers: readonly BuildProps[]): BuildProps {
-  const properties: Record<string, string> = {};
-  const packageVersions: Record<string, string> = {};
+  const properties: Record<string, string> = Object.create(null);
+  const packageVersions: Record<string, string> = Object.create(null);
   const defineSet = new Set<string>();
   for (const layer of layers) {
     Object.assign(properties, layer.properties);
@@ -196,21 +245,32 @@ export function mergeBuildProps(layers: readonly BuildProps[]): BuildProps {
 
 export function parseCsProj(src: string, uri: string, fileName: string, inherited?: BuildProps): CsProjInfo {
   const clean = stripXmlComments(src);
+  const lower = clean.toLowerCase();
+  const starts = buildLineStarts(clean);
   const localProps = parseBuildProps(clean);
-  const props: Record<string, string> = { ...(inherited?.properties ?? {}), ...localProps.properties };
-  const pkgVersions: Record<string, string> = { ...(inherited?.packageVersions ?? {}), ...localProps.packageVersions };
+  const props: Record<string, string> = Object.assign(Object.create(null), inherited?.properties, localProps.properties);
+  const pkgVersions: Record<string, string> = Object.assign(Object.create(null), inherited?.packageVersions, localProps.packageVersions);
 
-  const sdkMatch = /<Project\b[^>]*\bSdk\s*=\s*["']([^"']+)["']/i.exec(clean)
-    ?? /<Sdk\b[^>]*\bName\s*=\s*["']([^"']+)["']/i.exec(clean);
+  let sdk: string | undefined;
+  for (const { attrs } of findOpenTagAttrs(clean, lower, 'Project', 4)) {
+    const m = /\bSdk\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    if (m) { sdk = detach(m[1]); break; }
+  }
+  if (!sdk) {
+    for (const { attrs } of findOpenTagAttrs(clean, lower, 'Sdk', 8)) {
+      const m = /\bName\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      if (m) { sdk = detach(m[1]); break; }
+    }
+  }
   const tfmRaw = expandProps(firstTag(clean, 'TargetFramework') ?? inherited?.properties.targetframework, props);
   const tfmsRaw = expandProps(firstTag(clean, 'TargetFrameworks') ?? inherited?.properties.targetframeworks, props);
   const cleanTfm = (s: string | undefined): string | undefined => {
     const t = s?.trim();
-    return t && !t.includes('$(') ? t : undefined;
+    return t && !t.includes('$(') ? detach(t) : undefined;
   };
   const tfm = cleanTfm(tfmRaw);
   const targetFrameworks = tfmsRaw
-    ? tfmsRaw.split(';').map((s) => s.trim()).filter((s) => Boolean(s) && !s.includes('$('))
+    ? tfmsRaw.split(';').map((s) => s.trim()).filter((s) => Boolean(s) && !s.includes('$(')).map(detach)
     : tfm ? [tfm] : [];
   const langVersion = cleanTfm(expandProps(firstTag(clean, 'LangVersion') ?? inherited?.properties.langversion, props));
   const implicitRaw = expandProps(firstTag(clean, 'ImplicitUsings') ?? inherited?.properties.implicitusings, props);
@@ -219,10 +279,10 @@ export function parseCsProj(src: string, uri: string, fileName: string, inherite
   const rootNamespace = cleanTfm(expandProps(firstTag(clean, 'RootNamespace') ?? inherited?.properties.rootnamespace, props));
   const assemblyName = cleanTfm(expandProps(firstTag(clean, 'AssemblyName') ?? inherited?.properties.assemblyname, props));
   const outputType = cleanTfm(expandProps(firstTag(clean, 'OutputType') ?? inherited?.properties.outputtype, props));
-  const defineConstants = extractDefines(clean, props, inherited?.defineConstants);
+  const defineConstants = extractDefines(clean, lower, props, inherited?.defineConstants);
 
   const packages: PackageRef[] = [];
-  for (const m of scanXmlElements(clean, 'PackageReference')) {
+  for (const m of scanXmlElements(clean, lower, 'PackageReference')) {
     const attrs = m.attrs;
     const body = m.body;
     const inc = /\bInclude\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
@@ -232,21 +292,21 @@ export function parseCsProj(src: string, uri: string, fileName: string, inherite
       ?? /<Version>([^<]+)<\/Version>/i.exec(body)?.[1]?.trim()
       ?? pkgVersions[inc.toLowerCase()];
     const ver = cleanTfm(expandProps(rawVer, props));
-    packages.push({ name: inc, version: ver, line: lineAt(clean, m.index) });
+    packages.push({ name: detach(inc), version: detachOpt(ver), line: lineAt(starts, m.index) });
   }
 
   const projectRefs: ProjectRef[] = [];
-  for (const m of clean.matchAll(/<ProjectReference\b([^>]*)\/?>/gi)) {
-    const inc = /\bInclude\s*=\s*["']([^"']+)["']/i.exec(m[1])?.[1];
+  for (const { attrs, index } of findOpenTagAttrs(clean, lower, 'ProjectReference', 2000)) {
+    const inc = /\bInclude\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
     if (inc) {
-      projectRefs.push({ include: inc, line: lineAt(clean, m.index ?? 0) });
+      projectRefs.push({ include: detach(inc), line: lineAt(starts, index) });
     }
   }
 
   return {
-    uri,
-    name: fileName.replace(/\.csproj$/i, ''),
-    sdk: sdkMatch?.[1],
+    uri: detach(uri),
+    name: detach(fileName.replace(/\.csproj$/i, '')),
+    sdk,
     targetFramework: tfm ?? targetFrameworks[0],
     targetFrameworks,
     langVersion,
@@ -266,17 +326,20 @@ export function parseSolution(src: string, isSlnx = false): SlnProject[] {
   const out: SlnProject[] = [];
   if (isSlnx) {
     const clean = stripXmlComments(src);
-    for (const m of clean.matchAll(/<Project\b[^>]*\bPath\s*=\s*["']([^"']+)["']/gi)) {
-      const p = m[1];
-      if (!p.toLowerCase().endsWith('.csproj')) continue;
+    const lower = clean.toLowerCase();
+    const starts = buildLineStarts(clean);
+    for (const { attrs, index } of findOpenTagAttrs(clean, lower, 'Project', 2000)) {
+      const p = /\bPath\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
+      if (!p || !p.toLowerCase().endsWith('.csproj')) continue;
       const name = p.split(/[\\/]/).pop()?.replace(/\.csproj$/i, '') ?? p;
-      out.push({ name, path: p, line: lineAt(clean, m.index ?? 0) });
+      out.push({ name: detach(name), path: detach(p), line: lineAt(starts, index) });
     }
     return out;
   }
+  const starts = buildLineStarts(src);
   for (const m of src.matchAll(/^Project\("[^"]+"\)\s*=\s*"([^"]+)"\s*,\s*"([^"]+)"/gm)) {
     if (m[2].toLowerCase().endsWith('.csproj')) {
-      out.push({ name: m[1], path: m[2], line: lineAt(src, m.index ?? 0) });
+      out.push({ name: detach(m[1]), path: detach(m[2]), line: lineAt(starts, m.index ?? 0) });
     }
   }
   return out;
@@ -316,7 +379,8 @@ export function definesForTfm(tfm?: string): Set<string> {
     defs.add('NET');
     defs.add('NETCOREAPP');
     defs.add(`NET${major}_${minor}`);
-    for (let v = 5; v <= major; v++) {
+    const maxVer = Math.min(major, MAX_TFM_MAJOR);
+    for (let v = 5; v <= maxVer; v++) {
       defs.add(`NET${v}_0_OR_GREATER`);
     }
     const osMatch = /^net\d+\.\d+-([a-z]+)/.exec(clean);

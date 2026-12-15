@@ -33,6 +33,8 @@ const MAX_TODO_DECORATIONS = 500;
 const MAX_CODELENS = 500;
 const MAX_DOC_LINKS = 500;
 const MAX_HIERARCHY_ITEMS = 500;
+const MAX_DIAGNOSTICS_PER_FILE = 500;
+const MAX_REFERENCES = 2000;
 
 function mapCompletionKind(k: CompletionEntry['kind']): vscode.CompletionItemKind {
   switch (k) {
@@ -243,6 +245,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     const out: vscode.Diagnostic[] = [];
 
     for (const e of doc.errors) {
+      if (out.length >= MAX_DIAGNOSTICS_PER_FILE) break;
       const d = new vscode.Diagnostic(rangeOf(doc, e), e.message, vscode.DiagnosticSeverity.Error);
       d.source = 'OpenCSharp';
       d.code = 'syntax';
@@ -251,6 +254,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
     if (doc.errors.length === 0) {
       for (const ce of compileErrors(doc.ast)) {
+        if (out.length >= MAX_DIAGNOSTICS_PER_FILE) break;
         const d = new vscode.Diagnostic(rangeOf(doc, ce), ce.message, vscode.DiagnosticSeverity.Error);
         d.source = 'OpenCSharp';
         d.code = 'compile';
@@ -258,8 +262,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       }
 
       const targetVer = workspace.targetVersion(uri);
-      if (targetVer) {
+      if (targetVer && out.length < MAX_DIAGNOSTICS_PER_FILE) {
         for (const ve of versionErrors(doc.ast, doc.tokens, targetVer)) {
+          if (out.length >= MAX_DIAGNOSTICS_PER_FILE) break;
           const d = new vscode.Diagnostic(rangeOf(doc, ve), ve.message, vscode.DiagnosticSeverity.Error);
           d.source = 'OpenCSharp';
           d.code = 'lang-version';
@@ -267,24 +272,27 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         }
       }
 
-      const problems = checkDoc(doc, workspace.service, {
-        problems: cfg.get<boolean>('diagnostics.problems', true),
-        severity: cfg.get<Record<string, string>>('diagnostics.severity', {}),
-      });
-      for (const p of problems) {
-        const sev = p.severity === 'error'
-          ? vscode.DiagnosticSeverity.Error
-          : p.severity === 'warning'
-            ? vscode.DiagnosticSeverity.Warning
-            : p.severity === 'information'
-              ? vscode.DiagnosticSeverity.Information
-              : vscode.DiagnosticSeverity.Hint;
-        const d = new vscode.Diagnostic(rangeOf(doc, p.span), p.message, sev);
-        d.source = 'OpenCSharp';
-        d.code = p.code;
-        if (p.unnecessary) d.tags = [vscode.DiagnosticTag.Unnecessary];
-        if (p.deprecated) d.tags = [...(d.tags ?? []), vscode.DiagnosticTag.Deprecated];
-        out.push(d);
+      if (out.length < MAX_DIAGNOSTICS_PER_FILE) {
+        const problems = checkDoc(doc, workspace.service, {
+          problems: cfg.get<boolean>('diagnostics.problems', true),
+          severity: cfg.get<Record<string, string>>('diagnostics.severity', {}),
+        });
+        for (const p of problems) {
+          if (out.length >= MAX_DIAGNOSTICS_PER_FILE) break;
+          const sev = p.severity === 'error'
+            ? vscode.DiagnosticSeverity.Error
+            : p.severity === 'warning'
+              ? vscode.DiagnosticSeverity.Warning
+              : p.severity === 'information'
+                ? vscode.DiagnosticSeverity.Information
+                : vscode.DiagnosticSeverity.Hint;
+          const d = new vscode.Diagnostic(rangeOf(doc, p.span), p.message, sev);
+          d.source = 'OpenCSharp';
+          d.code = p.code;
+          if (p.unnecessary) d.tags = [vscode.DiagnosticTag.Unnecessary];
+          if (p.deprecated) d.tags = [...(d.tags ?? []), vscode.DiagnosticTag.Deprecated];
+          out.push(d);
+        }
       }
     }
 
@@ -593,12 +601,27 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const allowed = workspace.service.allowedContainersFor(target);
         const seen = new Set<string>();
         const locations: vscode.Location[] = [];
-        await workspace.visitCandidateDocs(target.name, (d) => {
-          const dUri = vscode.Uri.parse(d.uri);
-          for (const h of workspace.service.referencesInDoc(target, d, context.includeDeclaration, allowed, seen)) {
-            locations.push(new vscode.Location(dUri, rangeOf(d, h.span)));
-          }
-        }, token);
+        const linked = new vscode.CancellationTokenSource();
+        const cancelSub = token.onCancellationRequested(() => linked.cancel());
+        try {
+          await workspace.visitCandidateDocs(target.name, (d) => {
+            if (locations.length >= MAX_REFERENCES) {
+              linked.cancel();
+              return;
+            }
+            const dUri = vscode.Uri.parse(d.uri);
+            for (const h of workspace.service.referencesInDoc(target, d, context.includeDeclaration, allowed, seen)) {
+              locations.push(new vscode.Location(dUri, rangeOf(d, h.span)));
+              if (locations.length >= MAX_REFERENCES) {
+                linked.cancel();
+                break;
+              }
+            }
+          }, linked.token);
+        } finally {
+          cancelSub.dispose();
+          linked.dispose();
+        }
         return locations;
       },
     }),

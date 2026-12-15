@@ -60,6 +60,7 @@ export function registerCsProj(workspace?: Workspace): vscode.Disposable[] {
         return new vscode.Hover(md);
       }
       const lineText = document.lineAt(position.line).text;
+      if (lineText.length > 4096) return undefined;
       const tfmMatch = /<TargetFrameworks?>([^<]+)<\/TargetFrameworks?>/i.exec(lineText);
       if (tfmMatch) {
         const tfms = tfmMatch[1].split(';').map((s) => s.trim()).filter(Boolean);

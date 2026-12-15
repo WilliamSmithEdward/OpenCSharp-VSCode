@@ -11,6 +11,7 @@ import { parseSolution, type CsProjInfo } from './core/csproj';
 import { decodeSource, readFileBounded, type Workspace } from './workspace';
 
 const MAX_SLN_BYTES = 2_000_000;
+const MAX_DIR_ITEMS = 2000;
 
 const HIDDEN_DIRS = new Set(['bin', 'obj', '.git', '.vs', 'node_modules', 'TestResults']);
 
@@ -25,6 +26,36 @@ type SolNode =
 
 export function registerSolutionExplorer(workspace: Workspace): vscode.Disposable[] {
   const emitter = new vscode.EventEmitter<SolNode | undefined>();
+  const normPath = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+  let cachedSlns: { name: string; uri: vscode.Uri; refPaths: string[] }[] | undefined;
+  let cachedExclude = '';
+
+  const loadSolutions = async (): Promise<readonly { name: string; uri: vscode.Uri; refPaths: string[] }[]> => {
+    const exclude = workspace.excludeGlob() || '{**/bin/**,**/obj/**,**/node_modules/**}';
+    if (cachedSlns && cachedExclude === exclude) return cachedSlns;
+    const slnUris = await vscode.workspace.findFiles('**/*.{slnx,sln}', exclude);
+    const list: { name: string; uri: vscode.Uri; refPaths: string[] }[] = [];
+    for (const slnUri of slnUris.sort((a, b) => a.fsPath.localeCompare(b.fsPath))) {
+      try {
+        const buf = await readFileBounded(slnUri.fsPath, MAX_SLN_BYTES);
+        if (!buf) continue;
+        const text = decodeSource(buf);
+        const refs = parseSolution(text, slnUri.fsPath.toLowerCase().endsWith('.slnx'));
+        if (refs.length === 0) continue;
+        const slnDir = dirname(slnUri.fsPath);
+        list.push({
+          name: basename(slnUri.fsPath),
+          uri: slnUri,
+          refPaths: refs.map((r) => normPath(resolve(slnDir, r.path.replace(/\\/g, '/')))),
+        });
+      } catch {
+        // Skip unreadable solution file
+      }
+    }
+    cachedExclude = exclude;
+    cachedSlns = list;
+    return list;
+  };
 
   const provider: vscode.TreeDataProvider<SolNode> = {
     onDidChangeTreeData: emitter.event,
@@ -92,36 +123,24 @@ export function registerSolutionExplorer(workspace: Workspace): vscode.Disposabl
     async getChildren(node) {
       if (!node) {
         const allProjects = [...workspace.index.projects.values()].sort((a, b) => a.name.localeCompare(b.name));
-        const slnUris = await vscode.workspace.findFiles('**/*.{slnx,sln}', workspace.excludeGlob() || '{**/bin/**,**/obj/**,**/node_modules/**}');
-        if (slnUris.length > 0) {
+        const slns = await loadSolutions();
+        if (slns.length > 0) {
           const out: SolNode[] = [];
           const claimed = new Set<string>();
-          const normPath = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
           const projByPath = new Map<string, CsProjInfo>();
           for (const p of allProjects) {
             projByPath.set(normPath(vscode.Uri.parse(p.uri).fsPath), p);
           }
-          for (const slnUri of slnUris.sort((a, b) => a.fsPath.localeCompare(b.fsPath))) {
-            try {
-              const buf = await readFileBounded(slnUri.fsPath, MAX_SLN_BYTES);
-              if (!buf) continue;
-              const text = decodeSource(buf);
-              const refs = parseSolution(text, slnUri.fsPath.toLowerCase().endsWith('.slnx'));
-              if (refs.length === 0) continue;
-              const slnDir = dirname(slnUri.fsPath);
-              const matched: CsProjInfo[] = [];
-              for (const r of refs) {
-                const abs = normPath(resolve(slnDir, r.path.replace(/\\/g, '/')));
-                const found = projByPath.get(abs);
-                if (found) {
-                  matched.push(found);
-                  claimed.add(found.uri);
-                }
+          for (const sln of slns) {
+            const matched: CsProjInfo[] = [];
+            for (const abs of sln.refPaths) {
+              const found = projByPath.get(abs);
+              if (found) {
+                matched.push(found);
+                claimed.add(found.uri);
               }
-              out.push({ kind: 'solution', name: basename(slnUri.fsPath), uri: slnUri, projects: matched });
-            } catch {
-              // Skip unreadable solution file
             }
+            out.push({ kind: 'solution', name: sln.name, uri: sln.uri, projects: matched });
           }
           for (const proj of allProjects) {
             if (!claimed.has(proj.uri)) {
@@ -161,8 +180,14 @@ export function registerSolutionExplorer(workspace: Workspace): vscode.Disposabl
         const entries = await readdir(dirPath, { withFileTypes: true });
         const dirs = entries.filter((e) => e.isDirectory() && !HIDDEN_DIRS.has(e.name) && !e.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name));
         const files = entries.filter((e) => e.isFile() && /\.(?:cs|csproj|props|targets|json|razor|cshtml|xaml|resx|http|xml|config|md)$/i.test(e.name)).sort((a, b) => a.name.localeCompare(b.name));
-        for (const d of dirs) out.push({ kind: 'folder', path: join(dirPath, d.name), name: d.name });
-        for (const f of files) out.push({ kind: 'file', path: join(dirPath, f.name), name: f.name });
+        for (const d of dirs) {
+          if (out.length >= MAX_DIR_ITEMS) break;
+          out.push({ kind: 'folder', path: join(dirPath, d.name), name: d.name });
+        }
+        for (const f of files) {
+          if (out.length >= MAX_DIR_ITEMS) break;
+          out.push({ kind: 'file', path: join(dirPath, f.name), name: f.name });
+        }
       } catch {
         // Ignore unreadable folder
       }
@@ -183,17 +208,23 @@ export function registerSolutionExplorer(workspace: Workspace): vscode.Disposabl
     }, 150);
   };
 
+  const onSlnChanged = () => {
+    cachedSlns = undefined;
+    refresh();
+  };
+
   return [
     new vscode.Disposable(() => {
       disposed = true;
+      cachedSlns = undefined;
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = undefined; }
     }),
     view,
     emitter,
     slnWatcher,
-    slnWatcher.onDidChange(refresh),
-    slnWatcher.onDidCreate(refresh),
-    slnWatcher.onDidDelete(refresh),
+    slnWatcher.onDidChange(onSlnChanged),
+    slnWatcher.onDidCreate(onSlnChanged),
+    slnWatcher.onDidDelete(onSlnChanged),
     workspace.onDidChange(refresh),
   ];
 }

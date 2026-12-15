@@ -2,12 +2,15 @@
  * Runs external .NET project tools (`dotnet build`, `dotnet format`) in trusted workspaces.
  */
 import { execFile, type ChildProcess } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { parseMsBuildOutput, splitCommandArgs } from './core/tools';
 import { activeFolder, detectDotnetVersion, dotnetEnvFor, dotnetExecutable, ensureDotnetSdk, killProcessTree } from './launchpad';
-import { decodeSource, type Workspace } from './workspace';
+import { decodeSource, readFileBounded, type Workspace } from './workspace';
+
+const MAX_FORMAT_BYTES = 10_000_000;
+const MAX_BUILD_DIAGS_PER_FILE = 500;
+const MAX_BUILD_DIAGS_TOTAL = 5000;
 
 export interface ToolsController {
   disposables: vscode.Disposable[];
@@ -86,10 +89,14 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     const parsed = parseMsBuildOutput(`${stdout}\n${stderr}`);
 
     const byUri = new Map<string, vscode.Diagnostic[]>();
+    let totalDiags = 0;
     for (const d of parsed) {
+      if (totalDiags >= MAX_BUILD_DIAGS_TOTAL) break;
       const baseDir = d.project && isAbsolute(d.project) ? dirname(d.project) : folder.uri.fsPath;
       const abs = resolve(baseDir, d.file);
       const uri = vscode.Uri.file(abs).toString();
+      const list = byUri.get(uri) ?? [];
+      if (list.length >= MAX_BUILD_DIAGS_PER_FILE) continue;
       const endLine = d.endLine ?? d.line;
       const endCol = d.endColumn !== undefined ? Math.max(endLine === d.line ? d.column + 1 : 0, d.endColumn) : d.column + 1;
       const range = new vscode.Range(d.line, d.column, endLine, endCol);
@@ -101,17 +108,19 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       const diag = new vscode.Diagnostic(range, d.message, sev);
       diag.source = 'dotnet build';
       diag.code = d.code;
-      const list = byUri.get(uri) ?? [];
       list.push(diag);
       byUri.set(uri, list);
+      totalDiags++;
     }
     if (clearFirst) {
       const rawPrefix = folder.uri.toString().replace(/\/?$/, '/');
       const prefix = process.platform === 'win32' ? rawPrefix.toLowerCase() : rawPrefix;
+      const toDelete: vscode.Uri[] = [];
       collection.forEach((uri) => {
         const cur = process.platform === 'win32' ? uri.toString().toLowerCase() : uri.toString();
-        if (cur.startsWith(prefix)) collection.delete(uri);
+        if (cur.startsWith(prefix)) toDelete.push(uri);
       });
+      for (const uri of toDelete) collection.delete(uri);
     }
     for (const [uriStr, list] of byUri) {
       collection.set(vscode.Uri.parse(uriStr), list);
@@ -130,11 +139,14 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
   };
 
   const formatDocument = async (doc: vscode.TextDocument): Promise<vscode.TextEdit[] | undefined> => {
-    if (!vscode.workspace.isTrusted || doc.uri.scheme !== 'file') return undefined;
+    if (disposed || !vscode.workspace.isTrusted || doc.uri.scheme !== 'file') return undefined;
     const folder = vscode.workspace.getWorkspaceFolder(doc.uri) ?? activeFolder();
     if (!folder) return undefined;
-    const before = doc.getText();
     if (doc.isDirty) await doc.save();
+    if (disposed || doc.isClosed) return undefined;
+    const startVersion = doc.version;
+    const before = doc.getText();
+    if (before.length > MAX_FORMAT_BYTES) return undefined;
     const cwd = workspace?.projectFor(doc.uri)?.dir ?? folder.uri.fsPath;
     const custom = vscode.workspace.getConfiguration('opencsharp', doc.uri).get<string>('format.command', '').trim();
     let parts: string[];
@@ -142,7 +154,7 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       parts = splitCommandArgs(custom);
     } else {
       const sdk = await ensureDotnetSdk(doc.uri);
-      if (!sdk) return undefined;
+      if (!sdk || disposed || doc.isClosed || doc.version !== startVersion) return undefined;
       parts = [sdk.executable, 'format', '--include', doc.uri.fsPath];
     }
     if (parts.length === 0) return undefined;
@@ -153,9 +165,11 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       (child) => activeChildren.add(child),
       (child) => activeChildren.delete(child),
     );
-    if (disposed) return undefined;
+    if (disposed || doc.isClosed || doc.version !== startVersion) return undefined;
     try {
-      const after = decodeSource(await readFile(doc.uri.fsPath));
+      const buf = await readFileBounded(doc.uri.fsPath, MAX_FORMAT_BYTES);
+      if (!buf || disposed || doc.isClosed || doc.version !== startVersion) return undefined;
+      const after = decodeSource(buf);
       if (after && after !== before) {
         const full = new vscode.Range(doc.positionAt(0), doc.positionAt(before.length));
         return [vscode.TextEdit.replace(full, after)];

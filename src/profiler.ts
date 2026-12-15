@@ -2,10 +2,10 @@
  * Profile tree view and inline hot-line editor decorations for `.speedscope.json` .NET CPU profiles.
  */
 import { existsSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { parseSpeedscope, type ParsedProfile, type ProfileFunc } from './core/profile';
+import { readFileBounded } from './workspace';
 
 const MAX_PROFILE_BYTES = 50 * 1024 * 1024;
 
@@ -127,12 +127,12 @@ export function registerProfiler(): ProfilerController {
     if (!target) return;
     let text: string;
     try {
-      const st = await stat(target.fsPath);
-      if (st.size > MAX_PROFILE_BYTES) {
+      const buf = await readFileBounded(target.fsPath, MAX_PROFILE_BYTES);
+      if (!buf) {
         void vscode.window.showErrorMessage(vscode.l10n.t('CPU profile file exceeds the 50 MB size limit.'));
         return;
       }
-      text = await readFile(target.fsPath, 'utf8');
+      text = buf.toString('utf8');
     } catch {
       void vscode.window.showErrorMessage(vscode.l10n.t('Could not parse CPU profile file.'));
       return;

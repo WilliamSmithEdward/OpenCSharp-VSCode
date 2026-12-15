@@ -3,7 +3,7 @@
  * `.csproj` project files, and open unsaved editors.
  */
 import { existsSync } from 'node:fs';
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import * as vscode from 'vscode';
@@ -28,6 +28,23 @@ const MAX_NUGET_XML_FILES = 48;
 const MAX_WATCH_BURST = 500;
 const utf8Decoder = new TextDecoder('utf-8');
 const utf16LeDecoder = new TextDecoder('utf-16le');
+
+/**
+ * Reads a file via a single open file descriptor (`open` -> `fh.stat` -> `fh.readFile`)
+ * to avoid TOCTOU races and cap memory usage at `maxBytes`. Returns `undefined` if oversized.
+ */
+export async function readFileBounded(fsPath: string, maxBytes: number): Promise<Buffer | undefined> {
+  const fh = await open(fsPath, 'r');
+  try {
+    const st = await fh.stat();
+    if (st.size > maxBytes) return undefined;
+    const buf = await fh.readFile();
+    if (buf.byteLength > maxBytes) return undefined;
+    return buf;
+  } finally {
+    await fh.close();
+  }
+}
 
 /** Decodes raw file bytes handling UTF-16 LE/BE BOMs and UTF-8 BOM cleanly. */
 export function decodeSource(buf: Uint8Array): string {
@@ -627,10 +644,9 @@ export class Workspace implements vscode.Disposable {
           if (this.stubs.has(xmlUri) || this.inflightNuget.has(xmlUri)) continue;
           this.inflightNuget.add(xmlUri);
           try {
-            const st = await stat(xmlPath);
-            if (st.size > MAX_NUGET_XML_BYTES || this.disposed) continue;
-            const xml = await readFile(xmlPath, 'utf8');
-            if (this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) break;
+            const buf = await readFileBounded(xmlPath, MAX_NUGET_XML_BYTES);
+            if (!buf || this.disposed || this.nugetStubs.size >= MAX_NUGET_XML_FILES) continue;
+            const xml = buf.toString('utf8');
             const info = parseNugetXml(xml, xmlUri);
             if (info.symbols.length > 0) {
               this.index.set(info);
@@ -663,16 +679,8 @@ export class Workspace implements vscode.Disposable {
     try {
       let text: string;
       if (uri.scheme === 'file') {
-        const fh = await open(uri.fsPath, 'r');
-        let buf: Buffer;
-        try {
-          const st = await fh.stat();
-          if (st.size > maxSize) return;
-          buf = await fh.readFile();
-        } finally {
-          await fh.close();
-        }
-        if (buf.byteLength > maxSize) return;
+        const buf = await readFileBounded(uri.fsPath, maxSize);
+        if (!buf) return;
         text = decodeSource(buf);
       } else {
         const bytes = await vscode.workspace.fs.readFile(uri);
@@ -812,9 +820,9 @@ export class Workspace implements vscode.Disposable {
             const limit = this.maxFileSize(uri);
             let text: string;
             if (uri.scheme === 'file') {
-              const st = await stat(uri.fsPath);
-              if (st.size > limit) return undefined;
-              text = decodeSource(await readFile(uri.fsPath));
+              const buf = await readFileBounded(uri.fsPath, limit);
+              if (!buf) return undefined;
+              text = decodeSource(buf);
             } else {
               const bytes = await vscode.workspace.fs.readFile(uri);
               if (bytes.byteLength > limit) return undefined;

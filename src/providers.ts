@@ -2,7 +2,6 @@
  * Thin VS Code language provider adapters bridging VS Code APIs to `src/core/`.
  */
 import { existsSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import * as vscode from 'vscode';
 import { addUsingEdit, codeActions, organizeUsings, unusedUsingTargets } from './core/actions';
@@ -22,7 +21,7 @@ import {
 import type { Sym } from './core/symbols';
 import { versionErrors } from './core/versions';
 import type { ToolsController } from './tools';
-import { decodeSource, offsetOf, rangeOf, type Text, type Workspace } from './workspace';
+import { decodeSource, offsetOf, rangeOf, readFileBounded, type Text, type Workspace } from './workspace';
 
 export const SELECTOR: vscode.DocumentSelector = { language: 'csharp' };
 
@@ -297,12 +296,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       const uri = vscode.Uri.parse(uriStr);
       if (uri.scheme !== 'file') continue;
       try {
-        const st = await stat(uri.fsPath);
-        if (disposed || ticket !== wsSweepTicket) return;
-        if (st.size > workspace.maxFileSize(uri)) continue;
-        const text = decodeSource(await readFile(uri.fsPath));
-        if (disposed || ticket !== wsSweepTicket) return;
-        computeDiagnosticsForDoc(uri, openDoc(uriStr, text, false, workspace.activeDefines(uri)));
+        const buf = await readFileBounded(uri.fsPath, workspace.maxFileSize(uri));
+        if (!buf || disposed || ticket !== wsSweepTicket) continue;
+        computeDiagnosticsForDoc(uri, openDoc(uriStr, decodeSource(buf), false, workspace.activeDefines(uri)));
       } catch {
         // Ignore transient read errors
       }
@@ -355,12 +351,12 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       const limit = Math.max(workspace.maxFileSize(uri), 2_500_000);
       let src: string;
       if (uri.scheme === 'file') {
-        const st = await stat(uri.fsPath);
-        if (st.size > limit) {
+        const buf = await readFileBounded(uri.fsPath, limit);
+        if (!buf) {
           cache?.set(uriStr, undefined);
           return undefined;
         }
-        src = decodeSource(await readFile(uri.fsPath));
+        src = decodeSource(buf);
       } else {
         const bytes = await vscode.workspace.fs.readFile(uri);
         if (bytes.byteLength > limit) {
@@ -1225,9 +1221,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
               try {
                 const limit = workspace.maxFileSize(uri);
                 if (uri.scheme === 'file') {
-                  const st = await stat(uri.fsPath);
-                  if (st.size > limit) continue;
-                  src = decodeSource(await readFile(uri.fsPath));
+                  const buf = await readFileBounded(uri.fsPath, limit);
+                  if (!buf) continue;
+                  src = decodeSource(buf);
                 } else {
                   const bytes = await vscode.workspace.fs.readFile(uri);
                   if (bytes.byteLength > limit) continue;

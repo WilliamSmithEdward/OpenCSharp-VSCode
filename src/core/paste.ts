@@ -31,14 +31,23 @@ export function pasteUsingEdits(fromDoc: Doc, copiedText: string, toDoc: Doc, se
     ...service.index.globalUsings,
   ]);
   const needed = new Set<string>();
+  const checkedTypes = new Set<string>();
+  const checkedAttrs = new Set<string>();
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.kind !== 'ident') continue;
     const prev = i > 0 ? tokens[i - 1].text : '';
     if (prev === '.' || prev === '?.' || prev === '::') continue;
-    let sym = service.index.resolveType(tok.text, fromDoc.info, fromDoc.info.namespaces[0]);
-    if (!sym && (prev === '[' || prev === ',')) {
+    const isAttrPos = prev === '[' || prev === ',';
+    const seenSet = isAttrPos ? checkedAttrs : checkedTypes;
+    if (seenSet.has(tok.text)) continue;
+    seenSet.add(tok.text);
+    let sym = isAttrPos && checkedTypes.has(tok.text)
+      ? undefined
+      : service.index.resolveType(tok.text, fromDoc.info, fromDoc.info.namespaces[0]);
+    checkedTypes.add(tok.text);
+    if (!sym && isAttrPos) {
       sym = service.index.resolveType(`${tok.text}Attribute`, fromDoc.info, fromDoc.info.namespaces[0]);
     }
     if (sym && sym.namespace && inScopeFrom.has(sym.namespace) && !existing.has(sym.namespace)) {

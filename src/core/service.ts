@@ -63,6 +63,8 @@ export interface LocalBinding {
   params?: { name: string; type?: string; hasDefault?: boolean; modifiers?: string[] }[];
 }
 
+export type ScopeLocalsCache = Map<Node, Map<string, LocalBinding>>;
+
 export interface HoverInfo {
   markdown: string;
   span: Span;
@@ -290,7 +292,8 @@ function elementTypeOf(typeStr: string | undefined): string | undefined {
     short === 'Dictionary' || short === 'IDictionary' || short === 'IReadOnlyDictionary'
     || short === 'ConcurrentDictionary' || short === 'FrozenDictionary' || short === 'SortedDictionary'
   )) {
-    return `KeyValuePair<${args[0]}, ${args[1]}>`;
+    const kvp = `KeyValuePair<${args[0]}, ${args[1]}>`;
+    return kvp.length <= MAX_TYPE_LEN ? kvp : undefined;
   }
   return undefined;
 }
@@ -441,7 +444,31 @@ function clampOffset(src: string, offset: number): number {
 
 const MAX_COMPLETIONS = 500;
 const MAX_INLAY_HINTS = 500;
+const MAX_INFER_STEPS = 256;
+const MAX_INLINE_MEMBERS = 32;
 const BOOL_OPS = new Set(['==', '!=', '<', '>', '<=', '>=', '&&', '||']);
+
+function isCacheableScope(n: Node, hasTopLevel: boolean): boolean {
+  switch (n.kind) {
+    case 'Block':
+    case 'SwitchSection':
+    case 'Lambda':
+    case 'LocalFunc':
+    case 'ForEach':
+    case 'For':
+    case 'UsingStmt':
+    case 'Catch':
+    case 'Query':
+    case 'SwitchArm':
+    case 'Method':
+    case 'Constructor':
+      return true;
+    case 'CompilationUnit':
+      return hasTopLevel;
+    default:
+      return false;
+  }
+}
 
 export class Service {
   constructor(readonly index: Index) {}
@@ -462,12 +489,39 @@ export class Service {
   }
 
   /** Collects all local variables, parameters, foreach/catch/pattern variables in scope at `offset`. */
-  localsAt(doc: Doc, offset: number): Map<string, LocalBinding> {
+  localsAt(
+    doc: Doc,
+    offset: number,
+    scopeLocalsCache?: ScopeLocalsCache,
+    existingCtx?: ReturnType<Service['enclosingContext']>,
+  ): Map<string, LocalBinding> {
     offset = clampOffset(doc.src, offset);
-    const locals = new Map<string, LocalBinding>();
-    const ctx = this.enclosingContext(doc, offset);
+    const ctx = existingCtx ?? this.enclosingContext(doc, offset);
+    const hasTopLevel = !ctx.type && doc.ast.topLevelStmts.length > 0;
 
-    if (ctx.type?.primaryParams) {
+    let cachedIdx = -1;
+    if (scopeLocalsCache) {
+      let hasPostWork = false;
+      for (let pi = ctx.path.length - 1; pi >= 0; pi--) {
+        const nd = ctx.path[pi];
+        if (scopeLocalsCache.has(nd)) {
+          cachedIdx = pi;
+          break;
+        }
+        if (nd.kind === 'If' || nd.kind === 'While' || isCacheableScope(nd, hasTopLevel)) {
+          hasPostWork = true;
+        }
+      }
+      if (cachedIdx >= 0 && !hasPostWork) {
+        return scopeLocalsCache.get(ctx.path[cachedIdx])!;
+      }
+    }
+
+    const locals = cachedIdx >= 0
+      ? new Map(scopeLocalsCache!.get(ctx.path[cachedIdx])!)
+      : new Map<string, LocalBinding>();
+
+    if (cachedIdx < 0 && ctx.type?.primaryParams) {
       for (const p of ctx.type.primaryParams) {
         locals.set(p.name, { name: p.name, type: p.type, span: p.nameSpan, kind: 'param' });
       }
@@ -479,7 +533,7 @@ export class Service {
       }
     };
 
-    const collectOutVars = (root: Node): void => {
+    const collectOutVars = (root: Node, limitOffset: number): void => {
       walk(root, (nd) => {
         if (nd !== root && (nd.kind === 'Lambda' || nd.kind === 'LocalFunc' || nd.kind === 'Block')) return false;
         if (nd.kind === 'Call') {
@@ -488,7 +542,7 @@ export class Service {
           let recvTypeArgs: string[] = [];
           for (let i = 0; i < nd.args.length; i++) {
             const arg = nd.args[i];
-            if (arg.modifier === 'out' && arg.declType && arg.expr.kind === 'Ident' && arg.expr.name !== '_' && arg.expr.start <= offset) {
+            if (arg.modifier === 'out' && arg.declType && arg.expr.kind === 'Ident' && arg.expr.name !== '_' && arg.expr.start <= limitOffset) {
               let outTy: string | undefined = arg.declType === 'var' ? undefined : arg.declType;
               if (!outTy) {
                 if (!calleeSym) {
@@ -521,6 +575,14 @@ export class Service {
       });
     };
 
+    const collectPatternVars = (cond: Node, limitOffset: number): void => {
+      walk(cond, (cn) => {
+        if (cn.kind === 'Is' && cn.varName && cn.varSpan && cn.patternType && cn.varSpan.start <= limitOffset) {
+          locals.set(cn.varName, { name: cn.varName, type: cn.patternType, span: cn.varSpan, kind: 'pattern' });
+        }
+      });
+    };
+
     const isTerminating = (stmt: Stmt): boolean => {
       if (stmt.kind === 'Return' || stmt.kind === 'Throw' || stmt.kind === 'Break' || stmt.kind === 'Continue') return true;
       if (stmt.kind === 'Block' && stmt.stmts.length > 0) {
@@ -530,7 +592,7 @@ export class Service {
       return false;
     };
 
-    const collectStmts = (stmts: readonly Stmt[], enclosingType: TypeDecl | undefined): void => {
+    const collectStmts = (stmts: readonly Stmt[], enclosingType: TypeDecl | undefined, limitOffset: number): void => {
       // C# local functions are in scope throughout their enclosing block (including before their declaration)
       for (const s of stmts) {
         if (s.kind === 'LocalFunc') {
@@ -549,11 +611,11 @@ export class Service {
         }
       }
       for (const s of stmts) {
-        if (s.start > offset) break;
+        if (s.start > limitOffset) break;
         if (s.kind === 'LocalVar') {
           for (const d of s.decls) {
-            if (d.start > offset) break;
-            if (d.initializer) collectOutVars(d.initializer);
+            if (d.start > limitOffset) break;
+            if (d.initializer) collectOutVars(d.initializer, limitOffset);
             let ty: string | undefined = s.type === 'var' ? undefined : s.type;
             if (!ty && d.initializer) {
               ty = this.inferExprType(doc, d.initializer, locals, enclosingType, ctx.ns);
@@ -561,91 +623,95 @@ export class Service {
             locals.set(d.name, { name: d.name, type: ty, span: d.nameSpan, kind: 'local' });
           }
         } else if (s.kind === 'ExprStmt') {
-          collectOutVars(s.expr);
-        } else if (s.kind === 'ForEach' && offset >= s.start && offset <= s.end) {
-          let ty: string | undefined = s.type === 'var' ? undefined : s.type;
-          if (!ty) {
-            const iterTy = this.inferExprType(doc, s.iterable, locals, enclosingType, ctx.ns);
-            ty = elementTypeOf(iterTy);
-          }
-          locals.set(s.varName, { name: s.varName, type: ty, span: s.varSpan, kind: 'foreach' });
+          collectOutVars(s.expr, limitOffset);
         } else if (s.kind === 'If') {
-          collectOutVars(s.cond);
-          const inCondOrThen = offset >= s.cond.start && offset <= s.thenBranch.end;
-          const negatedGuardAfter = offset > s.end
+          collectOutVars(s.cond, limitOffset);
+          const negatedGuardAfter = limitOffset > s.end
             && isTerminating(s.thenBranch)
             && /\bis\s+not\b/.test(doc.src.slice(s.cond.start, s.cond.end));
-          if (inCondOrThen || negatedGuardAfter) {
-            // Pattern narrowing: `if (x is User u && u.Name ...)` and early-return `if (x is not User u) return; u.Name;`
-            walk(s.cond, (cn) => {
-              if (cn.kind === 'Is' && cn.varName && cn.varSpan && cn.patternType && cn.varSpan.start <= offset) {
-                locals.set(cn.varName, { name: cn.varName, type: cn.patternType, span: cn.varSpan, kind: 'pattern' });
-              }
-            });
+          if (negatedGuardAfter) {
+            // Early-return pattern narrowing: `if (x is not User u) return; u.Name;`
+            collectPatternVars(s.cond, limitOffset);
           }
-        } else if (s.kind === 'While' && offset >= s.cond.start && offset <= s.body.end) {
-          collectOutVars(s.cond);
-          walk(s.cond, (cn) => {
-            if (cn.kind === 'Is' && cn.varName && cn.varSpan && cn.patternType && cn.varSpan.start <= offset) {
-              locals.set(cn.varName, { name: cn.varName, type: cn.patternType, span: cn.varSpan, kind: 'pattern' });
-            }
-          });
         }
       }
     };
 
-    for (let pi = 0; pi < ctx.path.length; pi++) {
+    for (let pi = cachedIdx + 1; pi < ctx.path.length; pi++) {
       const n = ctx.path[pi];
-      if (n.kind === 'Method' || n.kind === 'Constructor' || n.kind === 'LocalFunc') {
+      if (n.kind === 'CompilationUnit') {
+        if (hasTopLevel) {
+          collectStmts(doc.ast.topLevelStmts, undefined, scopeLocalsCache ? doc.src.length : offset);
+          scopeLocalsCache?.set(n, new Map(locals));
+        }
+      } else if (n.kind === 'Method' || n.kind === 'Constructor' || n.kind === 'LocalFunc') {
         addParams(n.params, 'param');
+        scopeLocalsCache?.set(n, new Map(locals));
       } else if (n.kind === 'Lambda') {
         const inferred = n.params.some((p) => !p.type) ? this.inferLambdaParamTypes(doc, ctx, pi, locals) : undefined;
         for (let k = 0; k < n.params.length; k++) {
           const p = n.params[k];
           locals.set(p.name, { name: p.name, type: p.type ?? inferred?.[k], span: p.nameSpan, kind: 'lambdaParam' });
         }
-      } else if (n.kind === 'Catch' && n.name && n.nameSpan) {
-        locals.set(n.name, { name: n.name, type: n.type ?? 'System.Exception', span: n.nameSpan, kind: 'catch' });
+        scopeLocalsCache?.set(n, new Map(locals));
+      } else if (n.kind === 'Catch') {
+        if (n.name && n.nameSpan) {
+          locals.set(n.name, { name: n.name, type: n.type ?? 'System.Exception', span: n.nameSpan, kind: 'catch' });
+        }
+        scopeLocalsCache?.set(n, new Map(locals));
       } else if (n.kind === 'ForEach') {
         let ty: string | undefined = n.type === 'var' ? undefined : n.type;
         if (!ty) ty = elementTypeOf(this.inferExprType(doc, n.iterable, locals, ctx.type, ctx.ns));
         locals.set(n.varName, { name: n.varName, type: ty, span: n.varSpan, kind: 'foreach' });
-      } else if (n.kind === 'For' && n.init?.kind === 'LocalVar') {
-        for (const d of n.init.decls) {
-          const ty = n.init.type === 'var' && d.initializer
-            ? this.inferExprType(doc, d.initializer, locals, ctx.type, ctx.ns)
-            : n.init.type;
-          locals.set(d.name, { name: d.name, type: ty, span: d.nameSpan, kind: 'local' });
+        scopeLocalsCache?.set(n, new Map(locals));
+      } else if (n.kind === 'For') {
+        if (n.init?.kind === 'LocalVar') {
+          for (const d of n.init.decls) {
+            const ty = n.init.type === 'var' && d.initializer
+              ? this.inferExprType(doc, d.initializer, locals, ctx.type, ctx.ns)
+              : n.init.type;
+            locals.set(d.name, { name: d.name, type: ty, span: d.nameSpan, kind: 'local' });
+          }
         }
-      } else if (n.kind === 'UsingStmt' && n.resource?.kind === 'LocalVar') {
-        for (const d of n.resource.decls) {
-          const ty = n.resource.type === 'var' && d.initializer
-            ? this.inferExprType(doc, d.initializer, locals, ctx.type, ctx.ns)
-            : n.resource.type;
-          locals.set(d.name, { name: d.name, type: ty, span: d.nameSpan, kind: 'local' });
+        scopeLocalsCache?.set(n, new Map(locals));
+      } else if (n.kind === 'UsingStmt') {
+        if (n.resource?.kind === 'LocalVar') {
+          for (const d of n.resource.decls) {
+            const ty = n.resource.type === 'var' && d.initializer
+              ? this.inferExprType(doc, d.initializer, locals, ctx.type, ctx.ns)
+              : n.resource.type;
+            locals.set(d.name, { name: d.name, type: ty, span: d.nameSpan, kind: 'local' });
+          }
         }
+        scopeLocalsCache?.set(n, new Map(locals));
       } else if (n.kind === 'Query') {
         const srcTy = this.inferExprType(doc, n.source, locals, ctx.type, ctx.ns);
         locals.set(n.rangeVar, { name: n.rangeVar, type: elementTypeOf(srcTy), span: n.rangeVarSpan, kind: 'foreach' });
-      } else if (n.kind === 'SwitchArm' && n.varName && n.varSpan) {
-        let armTy = n.patternType;
-        if (!armTy || armTy === 'var') {
-          const sw = pi > 0 ? ctx.path[pi - 1] : undefined;
-          if (sw?.kind === 'SwitchExpr') {
-            armTy = this.inferExprType(doc, sw.expr, locals, ctx.type, ctx.ns);
+        scopeLocalsCache?.set(n, new Map(locals));
+      } else if (n.kind === 'SwitchArm') {
+        if (n.varName && n.varSpan) {
+          let armTy = n.patternType;
+          if (!armTy || armTy === 'var') {
+            const sw = pi > 0 ? ctx.path[pi - 1] : undefined;
+            if (sw?.kind === 'SwitchExpr') {
+              armTy = this.inferExprType(doc, sw.expr, locals, ctx.type, ctx.ns);
+            }
           }
+          locals.set(n.varName, { name: n.varName, type: armTy, span: n.varSpan, kind: 'pattern' });
         }
-        locals.set(n.varName, { name: n.varName, type: armTy, span: n.varSpan, kind: 'pattern' });
-      } else if (n.kind === 'Block') {
-        collectStmts(n.stmts, ctx.type);
-      } else if (n.kind === 'SwitchSection') {
-        collectStmts(n.stmts, ctx.type);
+        scopeLocalsCache?.set(n, new Map(locals));
+      } else if (n.kind === 'Block' || n.kind === 'SwitchSection') {
+        collectStmts(n.stmts, ctx.type, scopeLocalsCache ? n.end : offset);
+        scopeLocalsCache?.set(n, new Map(locals));
+      } else if (n.kind === 'If' && offset >= n.cond.start && offset <= n.thenBranch.end) {
+        const condLimit = offset <= n.cond.end ? offset : n.cond.end;
+        collectOutVars(n.cond, condLimit);
+        collectPatternVars(n.cond, condLimit);
+      } else if (n.kind === 'While' && offset >= n.cond.start && offset <= n.body.end) {
+        const condLimit = offset <= n.cond.end ? offset : n.cond.end;
+        collectOutVars(n.cond, condLimit);
+        collectPatternVars(n.cond, condLimit);
       }
-    }
-
-    // Top-level statements
-    if (!ctx.type && doc.ast.topLevelStmts.length > 0) {
-      collectStmts(doc.ast.topLevelStmts, undefined);
     }
 
     return locals;
@@ -907,8 +973,16 @@ export class Service {
   }
 
   /** Infers the C# type string of an expression without guessing on unknowns. */
-  inferExprType(doc: Doc, expr: Expr, locals: Map<string, LocalBinding>, enclosingType?: TypeDecl, ns?: string, depth = 0): string | undefined {
-    if (depth > 64) return undefined;
+  inferExprType(
+    doc: Doc,
+    expr: Expr,
+    locals: Map<string, LocalBinding>,
+    enclosingType?: TypeDecl,
+    ns?: string,
+    depth = 0,
+    budget: { steps: number } = { steps: MAX_INFER_STEPS },
+  ): string | undefined {
+    if (depth > 64 || budget.steps-- <= 0) return undefined;
     // Unwrap deep left-leaning binary arithmetic/concatenation chains iteratively so 10,000-term expressions never overflow stack
     while (expr.kind === 'Binary') {
       if (BOOL_OPS.has(expr.op)) return 'bool';
@@ -928,47 +1002,64 @@ export class Service {
         if (/[lL]$/.test(expr.raw)) return 'long';
         return 'int';
       case 'New':
-        if (expr.type && expr.type !== 'Array') return expr.type;
+        if (expr.type && expr.type !== 'Array') return expr.type.length <= MAX_TYPE_LEN ? expr.type : undefined;
         if (expr.initializer && expr.initializer.length > 0) {
           // Implicitly typed array: `new[] { a, b }`
           if (expr.type === 'Array' || (!expr.isAnonymous && doc.src.slice(expr.start, Math.min(doc.src.length, expr.start + 16)).replace(/\s+/g, '').startsWith('new['))) {
-            const elemTy = this.inferExprType(doc, expr.initializer[0], locals, enclosingType, ns, nextDepth);
-            return elemTy ? `${elemTy}[]` : expr.type;
+            const elemTy = this.inferExprType(doc, expr.initializer[0], locals, enclosingType, ns, nextDepth, budget);
+            if (elemTy) return elemTy.length + 2 <= MAX_TYPE_LEN ? `${elemTy}[]` : undefined;
+            return expr.type;
           }
           // Anonymous object: `new { Id = 1, Name = "Ada", ord.Title }`
           const fields: string[] = [];
+          let totalLen = 4; // "{ " + " }"
           for (const init of expr.initializer) {
+            if (fields.length >= MAX_INLINE_MEMBERS || budget.steps <= 0) return undefined;
+            let entry: string | undefined;
             if (init.kind === 'Assign' && init.left.kind === 'Ident') {
-              const ft = this.inferExprType(doc, init.right, locals, enclosingType, ns, nextDepth) ?? 'object';
-              fields.push(`${init.left.name}: ${ft}`);
+              const ft = this.inferExprType(doc, init.right, locals, enclosingType, ns, nextDepth, budget) ?? 'object';
+              entry = `${init.left.name}: ${ft}`;
             } else if (init.kind === 'Ident') {
-              const ft = this.inferExprType(doc, init, locals, enclosingType, ns, nextDepth) ?? 'object';
-              fields.push(`${init.name}: ${ft}`);
+              const ft = this.inferExprType(doc, init, locals, enclosingType, ns, nextDepth, budget) ?? 'object';
+              entry = `${init.name}: ${ft}`;
             } else if (init.kind === 'Member') {
-              const ft = this.inferExprType(doc, init, locals, enclosingType, ns, nextDepth) ?? 'object';
-              fields.push(`${init.member}: ${ft}`);
+              const ft = this.inferExprType(doc, init, locals, enclosingType, ns, nextDepth, budget) ?? 'object';
+              entry = `${init.member}: ${ft}`;
+            }
+            if (entry) {
+              totalLen += entry.length + (fields.length > 0 ? 2 : 0);
+              if (totalLen > MAX_TYPE_LEN) return undefined;
+              fields.push(entry);
             }
           }
           if (fields.length > 0) return `{ ${fields.join(', ')} }`;
         }
-        return expr.type;
+        return expr.type && expr.type.length <= MAX_TYPE_LEN ? expr.type : undefined;
       case 'Collection': {
         if (expr.elements.length > 0) {
-          const elemTy = this.inferExprType(doc, expr.elements[0], locals, enclosingType, ns, nextDepth);
-          if (elemTy) return `${elemTy}[]`;
+          const elemTy = this.inferExprType(doc, expr.elements[0], locals, enclosingType, ns, nextDepth, budget);
+          if (elemTy && elemTy.length + 2 <= MAX_TYPE_LEN) return `${elemTy}[]`;
         }
         return undefined;
       }
       case 'Tuple': {
-        const parts = expr.elements.map((el, idx) => {
-          const ty = this.inferExprType(doc, el.expr, locals, enclosingType, ns, nextDepth) ?? 'object';
-          return `${ty} ${el.name ?? `Item${idx + 1}`}`;
-        });
+        if (expr.elements.length > MAX_INLINE_MEMBERS) return undefined;
+        const parts: string[] = [];
+        let totalLen = 2; // "(" + ")"
+        for (let idx = 0; idx < expr.elements.length; idx++) {
+          if (budget.steps <= 0) return undefined;
+          const el = expr.elements[idx];
+          const ty = this.inferExprType(doc, el.expr, locals, enclosingType, ns, nextDepth, budget) ?? 'object';
+          const part = `${ty} ${el.name ?? `Item${idx + 1}`}`;
+          totalLen += part.length + (parts.length > 0 ? 2 : 0);
+          if (totalLen > MAX_TYPE_LEN) return undefined;
+          parts.push(part);
+        }
         return `(${parts.join(', ')})`;
       }
       case 'Cast':
       case 'As':
-        return expr.type;
+        return expr.type.length <= MAX_TYPE_LEN ? expr.type : undefined;
       case 'Is':
         return 'bool';
       case 'NameOf':
@@ -976,14 +1067,14 @@ export class Service {
       case 'TypeOf':
         return expr.isSizeOf ? 'int' : 'System.Type';
       case 'Default':
-        return expr.type;
+        return expr.type && expr.type.length <= MAX_TYPE_LEN ? expr.type : undefined;
       case 'Await':
-        return unwrapTaskType(this.inferExprType(doc, expr.expr, locals, enclosingType, ns, nextDepth));
+        return unwrapTaskType(this.inferExprType(doc, expr.expr, locals, enclosingType, ns, nextDepth, budget));
       case 'Ident': {
         if (expr.name === 'this' && enclosingType) return this.resolveEnclosingType(doc, enclosingType, ns)?.fqn ?? enclosingType.name;
         if (expr.name === 'base' && enclosingType?.bases[0]) return enclosingType.bases[0].name;
         const loc = locals.get(expr.name);
-        if (loc?.type) return loc.type;
+        if (loc?.type) return loc.type.length <= MAX_TYPE_LEN ? loc.type : undefined;
         if (enclosingType) {
           const typeSym = this.resolveEnclosingType(doc, enclosingType, ns);
           if (typeSym) {
@@ -1000,7 +1091,7 @@ export class Service {
         return undefined;
       }
       case 'Member': {
-        const recvType = this.inferExprType(doc, expr.object, locals, enclosingType, ns, nextDepth);
+        const recvType = this.inferExprType(doc, expr.object, locals, enclosingType, ns, nextDepth, budget);
         if (recvType) {
           const inline = inlineMembersOf(recvType);
           if (inline) {
@@ -1024,7 +1115,7 @@ export class Service {
       case 'Call': {
         if (expr.callee.kind === 'Member') {
           const memberName = expr.callee.member;
-          const recvType = this.inferExprType(doc, expr.callee.object, locals, enclosingType, ns, nextDepth);
+          const recvType = this.inferExprType(doc, expr.callee.object, locals, enclosingType, ns, nextDepth, budget);
           if (!recvType) return undefined;
           const { typeSym, args } = this.resolveReceiverType(recvType, doc.info, ns);
           if (!typeSym) return undefined;
@@ -1049,7 +1140,7 @@ export class Service {
                   innerLocals.set(lam.params[0].name, { name: lam.params[0].name, type: lam.params[0].type ?? elem, span: lam.params[0].nameSpan, kind: 'lambdaParam' });
                 }
                 if (lam.body.kind !== 'Block') {
-                  const resTy = this.inferExprType(doc, lam.body, innerLocals, enclosingType, ns, nextDepth);
+                  const resTy = this.inferExprType(doc, lam.body, innerLocals, enclosingType, ns, nextDepth, budget);
                   if (resTy) {
                     subArgs.push(mem.name === 'SelectMany' ? (elementTypeOf(resTy) ?? resTy) : resTy);
                   }
@@ -1064,7 +1155,7 @@ export class Service {
           const calleeName = expr.callee.name;
           const localFn = locals.get(calleeName);
           if (localFn?.kind === 'localFunc' && localFn.type) {
-            return localFn.type;
+            return localFn.type.length <= MAX_TYPE_LEN ? localFn.type : undefined;
           }
           if (enclosingType) {
             const typeSym = this.resolveEnclosingType(doc, enclosingType, ns);
@@ -1090,7 +1181,7 @@ export class Service {
         return undefined;
       }
       case 'Index': {
-        const objTy = this.inferExprType(doc, expr.object, locals, enclosingType, ns, nextDepth);
+        const objTy = this.inferExprType(doc, expr.object, locals, enclosingType, ns, nextDepth, budget);
         const direct = indexedValueTypeOf(objTy);
         if (direct) return direct;
         if (objTy) {
@@ -1104,56 +1195,33 @@ export class Service {
       }
       case 'SwitchExpr': {
         for (const arm of expr.arms) {
+          if (budget.steps <= 0) return undefined;
           if (arm.result.kind === 'ThrowExpr') continue;
-          const ty = this.inferExprType(doc, arm.result, locals, enclosingType, ns, nextDepth);
+          const ty = this.inferExprType(doc, arm.result, locals, enclosingType, ns, nextDepth, budget);
           if (ty) return ty;
         }
         return undefined;
       }
       case 'Binary':
-        return this.inferExprType(doc, expr.left, locals, enclosingType, ns, nextDepth)?.replace(/\?$/, '');
+        return this.inferExprType(doc, expr.left, locals, enclosingType, ns, nextDepth, budget)?.replace(/\?$/, '');
       case 'Ternary':
-        return this.inferExprType(doc, expr.whenTrue, locals, enclosingType, ns, nextDepth);
+        return this.inferExprType(doc, expr.whenTrue, locals, enclosingType, ns, nextDepth, budget);
       case 'Unary':
-        if (expr.op === '!') return expr.prefix ? 'bool' : this.inferExprType(doc, expr.operand, locals, enclosingType, ns, nextDepth)?.replace(/\?$/, '');
-        return this.inferExprType(doc, expr.operand, locals, enclosingType, ns, nextDepth);
+        if (expr.op === '!') return expr.prefix ? 'bool' : this.inferExprType(doc, expr.operand, locals, enclosingType, ns, nextDepth, budget)?.replace(/\?$/, '');
+        return this.inferExprType(doc, expr.operand, locals, enclosingType, ns, nextDepth, budget);
       default:
         return undefined;
     }
   }
 
   /** Resolves the symbol or local binding under `offset`. */
-  resolve(doc: Doc, offset: number, scopeLocalsCache?: Map<number, Map<string, LocalBinding>>): { sym?: Sym; local?: LocalBinding; span: Span } | undefined {
+  resolve(doc: Doc, offset: number, scopeLocalsCache?: ScopeLocalsCache): { sym?: Sym; local?: LocalBinding; span: Span } | undefined {
     offset = clampOffset(doc.src, offset);
     const ctx = this.enclosingContext(doc, offset);
     let cachedLocals: Map<string, LocalBinding> | undefined;
-    const getLocals = (): Map<string, LocalBinding> => {
-      if (cachedLocals) return cachedLocals;
-      if (scopeLocalsCache) {
-        let scopeNode: Node | undefined;
-        for (let pi = ctx.path.length - 1; pi >= 0; pi--) {
-          const k = ctx.path[pi].kind;
-          if (
-            k === 'Block' || k === 'SwitchSection' || k === 'Lambda' || k === 'LocalFunc'
-            || k === 'ForEach' || k === 'For' || k === 'UsingStmt' || k === 'Catch'
-            || k === 'Query' || k === 'SwitchArm' || k === 'Method' || k === 'Constructor'
-          ) {
-            scopeNode = ctx.path[pi];
-            break;
-          }
-        }
-        if (scopeNode) {
-          let scoped = scopeLocalsCache.get(scopeNode.start);
-          if (!scoped) {
-            scoped = this.localsAt(doc, scopeNode.end);
-            scopeLocalsCache.set(scopeNode.start, scoped);
-          }
-          cachedLocals = scoped;
-          return scoped;
-        }
-      }
-      return (cachedLocals = this.localsAt(doc, offset));
-    };
+    const getLocals = (): Map<string, LocalBinding> => (
+      cachedLocals ?? (cachedLocals = this.localsAt(doc, offset, scopeLocalsCache, ctx))
+    );
 
     // 1. Check if cursor is on a declaration name
     for (let i = ctx.path.length - 1; i >= 0; i--) {
@@ -1886,7 +1954,7 @@ export class Service {
 
     const hits: HighlightHit[] = [];
     const seen = new Set<number>();
-    const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
+    const scopeLocalsCache: ScopeLocalsCache = new Map();
 
     for (let i = 0; i < doc.tokens.length; i++) {
       const tok = doc.tokens[i];
@@ -1973,7 +2041,7 @@ export class Service {
       tokensToScan = d.tokens;
     }
     const hits: LocationHit[] = [];
-    const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
+    const scopeLocalsCache: ScopeLocalsCache = new Map();
     for (const tok of tokensToScan) {
       if (prefiltered || (tok.kind === 'ident' && tok.text === target.name)) {
         if (!includeDeclaration && d.uri === target.uri && tok.start === target.nameSpan.start) continue;
@@ -2213,17 +2281,11 @@ export class Service {
   inlayHints(doc: Doc, opts: InlayOptions, range?: Span): InlayHintEntry[] {
     const hints: InlayHintEntry[] = [];
     const inRange = (off: number) => !range || (off >= range.start && off <= range.end);
-    // Cache locals per enclosing member to prevent quadratic walks on large methods.
-    const localsCache = new Map<number, { ctx: ReturnType<Service['enclosingContext']>; locals: Map<string, LocalBinding> }>();
+    // Hierarchical scope cache prevents quadratic local walks on large methods and nested blocks.
+    const scopeLocalsCache: ScopeLocalsCache = new Map();
     const getScope = (off: number) => {
       const ctx = this.enclosingContext(doc, off);
-      const key = ctx.method?.start ?? -1;
-      let cached = localsCache.get(key);
-      if (!cached) {
-        cached = { ctx, locals: this.localsAt(doc, ctx.method?.end ?? off) };
-        localsCache.set(key, cached);
-      }
-      return cached;
+      return { ctx, locals: this.localsAt(doc, off, scopeLocalsCache, ctx) };
     };
 
     walk(doc.ast, (n) => {
@@ -2249,26 +2311,7 @@ export class Service {
       }
       if (hints.length >= MAX_INLAY_HINTS) return false;
       if (opts.returnTypes && n.kind === 'Lambda' && n.body.kind !== 'Block' && inRange(n.start)) {
-        const { locals: baseLocals } = getScope(n.start);
-        const lamCtx = this.enclosingContext(doc, n.body.start);
-        const locals = new Map(baseLocals);
-        for (let pi = 0; pi < lamCtx.path.length; pi++) {
-          const anc = lamCtx.path[pi];
-          if (anc.kind === 'Lambda') {
-            const inferred = anc.params.some((p) => !p.type) ? this.inferLambdaParamTypes(doc, lamCtx, pi, locals) : undefined;
-            for (let k = 0; k < anc.params.length; k++) {
-              const p = anc.params[k];
-              locals.set(p.name, { name: p.name, type: p.type ?? inferred?.[k], span: p.nameSpan, kind: 'lambdaParam' });
-            }
-          } else if (anc.kind === 'ForEach') {
-            let ty: string | undefined = anc.type === 'var' ? undefined : anc.type;
-            if (!ty) ty = elementTypeOf(this.inferExprType(doc, anc.iterable, locals, lamCtx.type, lamCtx.ns));
-            locals.set(anc.varName, { name: anc.varName, type: ty, span: anc.varSpan, kind: 'foreach' });
-          } else if (anc.kind === 'Query') {
-            const srcTy = this.inferExprType(doc, anc.source, locals, lamCtx.type, lamCtx.ns);
-            locals.set(anc.rangeVar, { name: anc.rangeVar, type: elementTypeOf(srcTy), span: anc.rangeVarSpan, kind: 'foreach' });
-          }
-        }
+        const { ctx: lamCtx, locals } = getScope(n.body.start);
         const retTy = this.inferExprType(doc, n.body, locals, lamCtx.type, lamCtx.ns);
         if (retTy) {
           const arrowIdx = doc.src.indexOf('=>', n.start);

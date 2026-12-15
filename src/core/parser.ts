@@ -1930,7 +1930,8 @@ export function parse(src: string, defines?: ReadonlySet<string>): ParseResult {
           hadTrailingNullable = false;
         } else if ((is('[', i) || is('?[', i)) && (is(']', i + 1) || is(',', i + 1))) {
           i++;
-          while (is(',', i)) i++;
+          let commas = 0;
+          while (is(',', i) && commas < 32) { i++; commas++; }
           if (!is(']', i)) return false;
           i++;
           isPlainIdentType = false;

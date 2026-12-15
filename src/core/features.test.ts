@@ -2714,4 +2714,102 @@ public class Outer
     const outDoc = openDoc('file:///OutExpr.cs', `public class T { void M(dynamic a) { Foo(out ${'a.'.repeat(300)}b); } }`);
     expect(outDoc.errors).toEqual([]);
   });
+
+  it('guards against exponential tuple/anonymous type OOMs, nested-block O(N^2) scope walks, oversized code actions, and 32 KB test filters', () => {
+    // 1. Chained tuples and anonymous objects never double into multi-GB strings
+    const tupleChain = Array.from({ length: 26 }, (_, i) => (i === 0 ? 'var t0 = (1, 1);' : `var t${i} = (t${i - 1}, t${i - 1});`)).join('\n');
+    const anonChain = Array.from({ length: 26 }, (_, i) => (i === 0 ? 'var a0 = new { X = 1, Y = 1 };' : `var a${i} = new { X = a${i - 1}, Y = a${i - 1} };`)).join('\n');
+    const oomSrc = `public class OomTest {\npublic void Run() {\n${tupleChain}\n${anonChain}\nvar done = t25;\n}\n}`;
+    const oomDoc = openDoc('file:///OomTest.cs', oomSrc);
+    const oomIdx = new Index();
+    oomIdx.set(oomDoc.info);
+    const oomSvc = new Service(oomIdx);
+    const tOom = performance.now();
+    const oomLocals = oomSvc.localsAt(oomDoc, oomSrc.indexOf('var done'));
+    for (const loc of oomLocals.values()) {
+      expect((loc.type ?? '').length).toBeLessThanOrEqual(512);
+    }
+    const oomHints = oomSvc.inlayHints(oomDoc, { parameterNames: 'none', varTypes: true, returnTypes: false });
+    for (const h of oomHints) {
+      expect(h.label.length).toBeLessThanOrEqual(520);
+    }
+    expect(performance.now() - tOom).toBeLessThan(150);
+
+    // 2. Hierarchical ScopeLocalsCache stays linear across hundreds of sibling if-blocks and keeps if/else pattern narrowing exact
+    const outerLocals = Array.from({ length: 150 }, (_, i) => `var v${i} = ${i};`).join('\n');
+    const ifBlocks = Array.from({ length: 250 }, () => 'if (flag) { Target(); }').join('\n');
+    const nestSrc = [
+      'public class User { public string Name { get; set; } }',
+      'public class Nest {',
+      '  void Target() {}',
+      '  public void Run(bool flag, object x) {',
+      outerLocals,
+      ifBlocks,
+      '    if (x is User u) { var a = u.Name; } else { var b = u; }',
+      '    if (x is User u3) _ = u3.Name;',
+      '  }',
+      '}',
+    ].join('\n');
+    const nestDoc = openDoc('file:///Nest.cs', nestSrc);
+    const nestIdx = new Index();
+    nestIdx.set(nestDoc.info);
+    const nestSvc = new Service(nestIdx);
+    const tNest = performance.now();
+    const targetHits = nestSvc.highlights(nestDoc, nestSrc.indexOf('void Target') + 5);
+    expect(targetHits.length).toBe(251);
+    const nameHits = nestSvc.highlights(nestDoc, nestSrc.indexOf('string Name') + 7);
+    expect(nameHits.length).toBe(3);
+    const scopeCache = new Map();
+    const elseU = nestSvc.resolve(nestDoc, nestSrc.indexOf('var b = u') + 8, scopeCache);
+    expect(elseU?.local).toBeUndefined();
+    const thenU = nestSvc.resolve(nestDoc, nestSrc.indexOf('u.Name'), scopeCache);
+    expect(thenU?.local?.type).toBe('User');
+    const bracelessU = nestSvc.resolve(nestDoc, nestSrc.indexOf('u3.Name'), scopeCache);
+    expect(bracelessU?.local?.type).toBe('User');
+    expect(performance.now() - tNest).toBeLessThan(250);
+
+    // 3. Large-span code action guards skip >250 KB whole-file rewrites while keeping lightweight rename, and linear cref parsing
+    const padBody = '    public int P() => 1;\n'.repeat(11_000);
+    const bigActionSrc = `namespace BigNs\n{\n  public class BigType\n  {\n${padBody}  }\n}\n`;
+    const bigActionDoc = openDoc('file:///OtherName.cs', bigActionSrc);
+    const nsActions = codeActions(bigActionDoc, { start: 2, end: 2 }, nestSvc);
+    expect(nsActions.some((a) => a.title === 'Convert to file-scoped namespace')).toBe(false);
+    const clsOff = bigActionSrc.indexOf('BigType');
+    const clsActions = codeActions(bigActionDoc, { start: clsOff, end: clsOff }, nestSvc);
+    expect(clsActions.some((a) => a.title.startsWith('Move type to'))).toBe(false);
+    expect(clsActions.some((a) => a.title === "Rename type to 'OtherName'")).toBe(true);
+
+    const tLinks = performance.now();
+    const evilLinkDoc = openDoc('file:///Links.cs', `/// <see cref="Foo${'('.repeat(5000)}"/>\n/// <see cref="M:Bar.Baz(int)"/>\nclass Bar { void Baz(int x) {} }`);
+    const links = documentLinks(evilLinkDoc);
+    expect(links.some((l) => l.targetName === 'Bar.Baz')).toBe(true);
+    expect(performance.now() - tLinks).toBeLessThan(100);
+
+    // 4. Deduplicated paste-using scan, bounded lambda comma lookahead, clean #define comments, and 16 KB test filter cap
+    const fromPaste = openDoc('file:///FromPaste.cs', 'using Alpha;\nusing Beta;\npublic class From {}');
+    const toPaste = openDoc('file:///ToPaste.cs', 'namespace Dest;\npublic class To {}');
+    const pasteIdx = new Index();
+    pasteIdx.set(openDoc('file:///Alpha.cs', 'namespace Alpha;\npublic class Order {}').info);
+    pasteIdx.set(openDoc('file:///Beta.cs', 'namespace Beta;\npublic class CustomAttribute {}').info);
+    pasteIdx.set(fromPaste.info);
+    pasteIdx.set(toPaste.info);
+    const pasteSvc = new Service(pasteIdx);
+    const tPaste = performance.now();
+    const pasteEdits = pasteUsingEdits(fromPaste, '[Custom]\n' + 'Order o = new Order();\n'.repeat(1000), toPaste, pasteSvc);
+    expect(pasteEdits.length).toBe(1);
+    expect(pasteEdits[0].newText).toContain('using Alpha;');
+    expect(pasteEdits[0].newText).toContain('using Beta;');
+    expect(performance.now() - tPaste).toBeLessThan(150);
+
+    const tCommas = performance.now();
+    expect(() => parse(`class T { void M() { var x = a[${','.repeat(4000)}]; } }`)).not.toThrow();
+    expect(performance.now() - tCommas).toBeLessThan(150);
+
+    const defLex = lex('#define FOO//inline\n#if FOO\nint ok = 1;\n#endif\n', new Set());
+    expect(defLex.tokens.some((t) => t.text === 'ok')).toBe(true);
+
+    expect(buildDotnetTestFilter(['Ns.A.T1', 'Ns.A.T2'])).toBe('FullyQualifiedName~Ns.A.T1|FullyQualifiedName~Ns.A.T2');
+    const hugeFilter = buildDotnetTestFilter(Array.from({ length: 1000 }, (_, i) => `Very.Long.Namespace.TestSuiteClass.TestMethodNumber_${i}`));
+    expect(hugeFilter).toBe('');
+  });
 });

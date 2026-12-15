@@ -48,6 +48,25 @@ function splitBaseArgs(raw: string): string[] {
 }
 
 const MAX_SUB_TYPE_LEN = 512;
+const MAX_REWRITE_SPAN = 250_000;
+const MAX_INVERT_IF_SPAN = 100_000;
+const MAX_PROP_EXPR_BODY_SPAN = 4096;
+const STMT_KINDS = new Set([
+  'ExprStmt', 'LocalVar', 'Return', 'Throw', 'If', 'For', 'ForEach', 'While',
+  'Do', 'Switch', 'Try', 'Break', 'Continue', 'UsingStmt', 'Lock',
+]);
+const EXTRACTABLE = new Set([
+  'Literal', 'Ident', 'Member', 'Call', 'Index', 'New', 'Unary', 'Binary',
+  'Ternary', 'Cast', 'Await', 'TypeOf', 'NameOf', 'Default', 'Collection',
+  'Tuple', 'SwitchExpr', 'Query',
+]);
+const VALUE_TYPES = new Set([
+  'int', 'long', 'short', 'byte', 'sbyte', 'uint', 'ulong', 'ushort', 'bool', 'char', 'float', 'double', 'decimal',
+]);
+const RESERVED_CALLS = new Set([
+  'nameof', 'typeof', 'sizeof', 'default', 'checked', 'unchecked', 'unsafe', 'switch', 'delegate',
+]);
+const NON_IGNORABLE = new Set(['syntax', 'compile', 'lang-version', 'source.organizeImports']);
 
 function subTypeParams(raw: string | undefined, typeParams: readonly string[] | undefined, typeArgs: readonly string[]): string | undefined {
   if (!raw || !typeParams?.length || !typeArgs.length) return raw;
@@ -417,6 +436,7 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
     nsNode
     && nsNode.kind === 'Namespace'
     && !nsNode.fileScoped
+    && nsNode.end - nsNode.start <= MAX_REWRITE_SPAN
     && range.start <= nsNode.nameSpan.end + 5
     && doc.ast.members.filter((m) => m.kind === 'Namespace').length === 1
   ) {
@@ -541,7 +561,7 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
         edits: [{ span: { start: arrowIdx, end: endPos }, newText: `\n${pIndent}{\n${pIndent}    get\n${pIndent}    {\n${pIndent}        return ${exprText};\n${pIndent}    }\n${pIndent}}` }],
       });
     }
-  } else if (propNode && propNode.kind === 'Property' && propNode.body && !propNode.exprBody && !propNode.isIndexer && !propNode.initializer) {
+  } else if (propNode && propNode.kind === 'Property' && propNode.body && !propNode.exprBody && !propNode.isIndexer && !propNode.initializer && propNode.body.end - propNode.body.start <= MAX_PROP_EXPR_BODY_SPAN) {
     const bodySrc = doc.src.slice(propNode.body.start, propNode.body.end);
     const singleGet = /^\{\s*get\s*(?:\{\s*return\s+([^;{}]+);\s*\}|=>\s*([^;{}]+);)\s*\}$/.exec(bodySrc);
     const retExpr = (singleGet?.[1] ?? singleGet?.[2])?.trim();
@@ -556,7 +576,10 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
 
   // 9b. Make method `async` when `await` is used in a non-async method, or fix `async void` -> `async Task`
   if (methodNode && methodNode.kind === 'Method' && methodNode.returnTypeSpan && !methodNode.isOperator) {
-    if (!methodNode.modifiers.includes('async') && (methodNode.body || methodNode.exprBody) && doc.src.slice(methodNode.start, methodNode.end).includes('await')) {
+    const awaitPos = !methodNode.modifiers.includes('async') && (methodNode.body || methodNode.exprBody)
+      ? doc.src.indexOf('await', methodNode.start)
+      : -1;
+    if (awaitPos >= 0 && awaitPos < methodNode.end) {
       let hasDirectAwait = false;
       walk(methodNode.body ?? methodNode.exprBody!, (nd) => {
         if (hasDirectAwait) return false;
@@ -590,7 +613,7 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
 
   // 9c. Invert `if (...) { A } else { B }` statement (only for block `else`, never `else if` or pattern-var conditions)
   const ifNode = [...path].reverse().find((n) => n.kind === 'If');
-  if (ifNode && ifNode.kind === 'If' && ifNode.elseBranch?.kind === 'Block' && range.start <= ifNode.cond.end + 4) {
+  if (ifNode && ifNode.kind === 'If' && ifNode.elseBranch?.kind === 'Block' && ifNode.end - ifNode.start <= MAX_INVERT_IF_SPAN && range.start <= ifNode.cond.end + 4) {
     let declaresPatternVar = false;
     walk(ifNode.cond, (nd) => {
       if (nd.kind === 'Is' && nd.varName) {
@@ -619,7 +642,6 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
 
   // 9d. Remove unreachable statement when cursor is on an `unreachable` diagnostic
   if (diagnosticCodes.includes('unreachable')) {
-    const STMT_KINDS = new Set(['ExprStmt', 'LocalVar', 'Return', 'Throw', 'If', 'For', 'ForEach', 'While', 'Do', 'Switch', 'Try', 'Break', 'Continue', 'UsingStmt', 'Lock']);
     const stmtToDel = [...path].reverse().find((n) => STMT_KINDS.has(n.kind));
     if (stmtToDel) {
       actions.push({
@@ -642,11 +664,6 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
     const stmtNode = stmtIdx >= 0 ? path[stmtIdx] : undefined;
     const stmtParent = stmtIdx > 0 ? path[stmtIdx - 1] : undefined;
     const inBlockLike = stmtParent !== undefined && (stmtParent.kind === 'Block' || stmtParent.kind === 'SwitchSection' || stmtParent.kind === 'CompilationUnit');
-    const EXTRACTABLE = new Set([
-      'Literal', 'Ident', 'Member', 'Call', 'Index', 'New', 'Unary', 'Binary',
-      'Ternary', 'Cast', 'Await', 'TypeOf', 'NameOf', 'Default', 'Collection',
-      'Tuple', 'SwitchExpr', 'Query',
-    ]);
     const exprPath = selStart < selEnd ? pathAt(doc.ast, selStart) : [];
     const exprIdx = exprPath.findIndex((n) => n.start === selStart && n.end === selEnd && EXTRACTABLE.has(n.kind));
     const exprNode = exprIdx >= 0 ? exprPath[exprIdx] : undefined;
@@ -682,16 +699,18 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
     try { rawStem = decodeURIComponent(rawStem); } catch { /* keep raw */ }
     const fileStem = rawStem;
     if (fileStem && fileStem.toLowerCase() !== typeNode.name.toLowerCase()) {
-      const usingsBlock = doc.ast.usings.map((u) => doc.src.slice(u.start, u.end)).join('\n');
-      const ns = doc.info.namespaces[0];
-      const typeText = doc.src.slice(typeNode.start, typeNode.end);
-      const newContent = `${usingsBlock ? `${usingsBlock}\n\n` : ''}${ns ? `namespace ${ns};\n\n` : ''}${typeText}\n`;
-      actions.push({
-        title: `Move type to ${typeNode.name}.cs`,
-        kind: 'refactor',
-        edits: [{ span: { start: typeNode.start, end: typeNode.end }, newText: '' }],
-        createFile: { fileName: `${typeNode.name}.cs`, content: newContent },
-      });
+      if (typeNode.end - typeNode.start <= MAX_REWRITE_SPAN) {
+        const usingsBlock = doc.ast.usings.map((u) => doc.src.slice(u.start, u.end)).join('\n');
+        const ns = doc.info.namespaces[0];
+        const typeText = doc.src.slice(typeNode.start, typeNode.end);
+        const newContent = `${usingsBlock ? `${usingsBlock}\n\n` : ''}${ns ? `namespace ${ns};\n\n` : ''}${typeText}\n`;
+        actions.push({
+          title: `Move type to ${typeNode.name}.cs`,
+          kind: 'refactor',
+          edits: [{ span: { start: typeNode.start, end: typeNode.end }, newText: '' }],
+          createFile: { fileName: `${typeNode.name}.cs`, content: newContent },
+        });
+      }
       if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(fileStem) && !KEYWORDS.has(fileStem)) {
         const renameEdits: TextEdit[] = [{ span: typeNode.nameSpan, newText: fileStem }];
         for (const m of typeNode.members) {
@@ -713,10 +732,9 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
   const ownerFn = [...path].reverse().find((n) => n.kind === 'Method' || n.kind === 'Constructor');
   if (paramNode && paramNode.kind === 'Param' && ownerFn && (ownerFn.kind === 'Method' || ownerFn.kind === 'Constructor') && ownerFn.body) {
     const pt = (paramNode.type ?? '').replace(/\?$/, '');
-    const valueTypes = new Set(['int', 'long', 'short', 'byte', 'sbyte', 'uint', 'ulong', 'ushort', 'bool', 'char', 'float', 'double', 'decimal']);
-    const bodyText = doc.src.slice(ownerFn.body.start, ownerFn.body.end);
     const safeParam = escIdent(paramNode.name);
-    if (pt && !valueTypes.has(pt) && !bodyText.includes(`ThrowIfNull(${safeParam})`)) {
+    const existingCheck = doc.src.indexOf(`ThrowIfNull(${safeParam})`, ownerFn.body.start);
+    if (pt && !VALUE_TYPES.has(pt) && (existingCheck < 0 || existingCheck >= ownerFn.body.end)) {
       const insertAt = ownerFn.body.start + 1;
       const fnIndent = indentOfLine(doc.src, ownerFn.start);
       actions.push({
@@ -771,7 +789,7 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
         let hasDiscard = false;
         for (const arm of swExprNode.arms) {
           const arrowPos = doc.src.indexOf('=>', arm.start);
-          const rawPat = (arrowPos > arm.start ? doc.src.slice(arm.start, arrowPos) : '').trim();
+          const rawPat = (arrowPos > arm.start && arrowPos < arm.end ? doc.src.slice(arm.start, arrowPos) : '').trim();
           if (rawPat === '_' || /^_\s+when\b/.test(rawPat)) {
             hasDiscard = true;
             break;
@@ -831,7 +849,6 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
 
   // 15. Generate missing method stub on unresolved call inside class (infers arg types, param names, static & async)
   const callNode = [...path].reverse().find((n) => n.kind === 'Call');
-  const RESERVED_CALLS = new Set(['nameof', 'typeof', 'sizeof', 'default', 'checked', 'unchecked', 'unsafe', 'switch', 'delegate']);
   if (callNode && callNode.kind === 'Call' && typeNode && typeNode.bodySpan) {
     const targetName = callNode.callee.kind === 'Ident'
       ? callNode.callee.name
@@ -877,7 +894,6 @@ export function codeActions(doc: Doc, range: Span, service: Service, diagnosticC
   }
 
   // 16. Ignore semantic diagnostic on line (do not offer for syntax/compile/lang-version/source actions)
-  const NON_IGNORABLE = new Set(['syntax', 'compile', 'lang-version', 'source.organizeImports']);
   for (const code of new Set(diagnosticCodes)) {
     if (NON_IGNORABLE.has(code)) continue;
     const lineStart = doc.src.lastIndexOf('\n', range.start) + 1;

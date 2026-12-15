@@ -16,7 +16,7 @@ import { namespaceForPath } from './core/move';
 import { documentLinks, foldingRanges, selectionRanges } from './core/ranges';
 import {
   entryPointSpan, openDoc, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
-  type CodeLensEntry, type CompletionEntry, type Doc, type LocalBinding,
+  type CodeLensEntry, type CompletionEntry, type Doc, type ScopeLocalsCache,
 } from './core/service';
 import type { Sym } from './core/symbols';
 import { versionErrors } from './core/versions';
@@ -806,7 +806,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
               linked.cancel();
               return;
             }
-            const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
+            const scopeLocalsCache: ScopeLocalsCache = new Map();
             for (const tok of d.tokens) {
               if (linked.token.isCancellationRequested || grouped.size >= MAX_HIERARCHY_ITEMS) {
                 linked.cancel();
@@ -852,7 +852,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const endOff = offsetOf(doc, item.range.end);
         const calls: vscode.CallHierarchyOutgoingCall[] = [];
         const grouped = new Map<string, { sym: Sym; spans: { start: number; end: number }[] }>();
-        const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
+        const scopeLocalsCache: ScopeLocalsCache = new Map();
         walk(doc.ast, (node) => {
           if (token.isCancellationRequested || grouped.size >= MAX_HIERARCHY_ITEMS) return false;
           if (node.end < startOff || node.start > endOff) return false;
@@ -1023,6 +1023,8 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       provideDocumentLinks(document) {
         const doc = workspace.doc(document);
         if (!doc.src) return [];
+        const openByUri = new Map<string, vscode.TextDocument>();
+        for (const td of vscode.workspace.textDocuments) openByUri.set(td.uri.toString(), td);
         const out: vscode.DocumentLink[] = [];
         for (const l of documentLinks(doc)) {
           if (out.length >= MAX_DOC_LINKS) break;
@@ -1039,9 +1041,10 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
             const targetLine = rangeOf(doc, sym.nameSpan).start.line + 1;
             out.push(new vscode.DocumentLink(r, vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` })));
           } else {
-            const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === sym!.uri);
+            const openTd = openByUri.get(sym.uri);
             if (openTd) {
-              const targetLine = rangeOf(workspace.doc(openTd), sym.nameSpan).start.line + 1;
+              const openDoc = workspace.doc(openTd);
+              const targetLine = openDoc.src ? rangeOf(openDoc, sym.nameSpan).start.line + 1 : 1;
               out.push(new vscode.DocumentLink(r, vscode.Uri.parse(sym.uri).with({ fragment: `L${targetLine}` })));
             } else {
               const link = new vscode.DocumentLink(r);

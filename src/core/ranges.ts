@@ -157,7 +157,11 @@ export function documentLinks(doc: Doc): DocLink[] {
     if (c.kind !== 'doc') continue;
     for (const m of c.text.matchAll(/cref\s*=\s*(["'])([^"']+)\1/g)) {
       const rawVal = m[2].trim();
-      const targetName = rawVal.replace(/^[A-Z]:/, '').replace(/\{[^}]*\}/g, '').replace(/\(.*\)$/, '');
+      let targetName = rawVal.replace(/^[A-Z]:/, '').replace(/\{[^}]*\}/g, '');
+      if (targetName.endsWith(')')) {
+        const open = targetName.indexOf('(');
+        if (open >= 0) targetName = targetName.slice(0, open);
+      }
       if (!targetName) continue;
       const quoteIdx = m[0].indexOf(m[1]);
       const valOffset = c.start + (m.index ?? 0) + quoteIdx + 1;

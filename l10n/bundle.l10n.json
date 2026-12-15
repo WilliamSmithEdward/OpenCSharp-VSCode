@@ -42,6 +42,7 @@
   "Enter the name of the new {0}": "Enter the name of the new {0}",
   "Enter the new project name": "Enter the new project name",
   "External build analysis is disabled in untrusted workspaces.": "External build analysis is disabled in untrusted workspaces.",
+  "Failed to update global.json: {0}": "Failed to update global.json: {0}",
   "Files referencing {0}": "Files referencing {0}",
   "Focuses the VS Code Testing view.": "Focuses the VS Code Testing view.",
   "Formatted {0} C# files.": "Formatted {0} C# files.",

@@ -58,22 +58,26 @@ export function registerTesting(workspace: Workspace): TestingController {
     count = 0;
     const byClass = new Map<string, vscode.TestItem>();
 
+    const openByUri = new Map<string, vscode.TextDocument>();
+    for (const d of vscode.workspace.textDocuments) openByUri.set(d.uri.toString(), d);
+
     for (const { uriStr, tests } of discovered) {
       const uri = vscode.Uri.parse(uriStr);
-      const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+      const openDoc = openByUri.get(uriStr);
       const docRef = openDoc ? workspace.doc(openDoc) : undefined;
+      const hasSrc = Boolean(docRef && docRef.src);
 
       for (const t of tests) {
         let clsItem = byClass.get(t.className);
         if (!clsItem) {
           clsItem = ctrl.createTestItem(t.className, t.className.split('.').pop() ?? t.className, uri);
           const classSym = workspace.index.byFqnAll(t.className).find((s) => s.uri === uriStr);
-          if (docRef && classSym) clsItem.range = rangeOf(docRef, classSym.nameSpan);
+          if (hasSrc && classSym) clsItem.range = rangeOf(docRef!, classSym.nameSpan);
           byClass.set(t.className, clsItem);
           ctrl.items.add(clsItem);
         }
         const item = ctrl.createTestItem(t.id, t.methodName, uri);
-        if (docRef) item.range = rangeOf(docRef, t.span);
+        if (hasSrc) item.range = rangeOf(docRef!, t.span);
         clsItem.children.add(item);
         count++;
       }
@@ -87,6 +91,27 @@ export function registerTesting(workspace: Workspace): TestingController {
       refreshTimer = undefined;
       refresh();
     }, 200);
+  };
+
+  const filterArgFor = (request: vscode.TestRunRequest, targets: readonly vscode.TestItem[]): string => {
+    if ((!request.include && !request.exclude?.length) || targets.length === 0 || (count > 0 && targets.length === count)) {
+      return '';
+    }
+    const targetIds = new Set(targets.map((t) => t.id));
+    const filterIds: string[] = [];
+    ctrl.items.forEach((clsItem) => {
+      if (clsItem.children.size === 0) {
+        if (targetIds.has(clsItem.id)) filterIds.push(clsItem.id);
+        return;
+      }
+      const selected: string[] = [];
+      clsItem.children.forEach((child) => {
+        if (targetIds.has(child.id)) selected.push(child.id);
+      });
+      if (selected.length === clsItem.children.size) filterIds.push(clsItem.id);
+      else filterIds.push(...selected);
+    });
+    return buildDotnetTestFilter(filterIds.length > 0 ? filterIds : targets.map((t) => t.id));
   };
 
   const resolveTestCwd = (targets: readonly vscode.TestItem[], folder: vscode.WorkspaceFolder): string => {
@@ -135,9 +160,8 @@ export function registerTesting(workspace: Workspace): TestingController {
       const trxName = `run-${++trxSeq}.trx`;
       const trxPath = join(trxDir, trxName);
       const args = [...baseArgs.slice(1), '--results-directory', trxDir, '--logger', `trx;LogFileName=${trxName}`];
-      if ((request.include || request.exclude?.length) && targets.length > 0) {
-        args.push('--filter', buildDotnetTestFilter(targets.map((t) => t.id)));
-      }
+      const filter = filterArgFor(request, targets);
+      if (filter) args.push('--filter', filter);
 
       const extraEnv = dotnetEnvFor(baseArgs[0]);
       await new Promise<void>((resolve) => {
@@ -228,9 +252,8 @@ export function registerTesting(workspace: Workspace): TestingController {
     if (!folder) return;
     const targets = collectTargets(request);
 
-    const filterArgs = (request.include || request.exclude?.length) && targets.length > 0
-      ? ['--filter', buildDotnetTestFilter(targets.map((t) => t.id))]
-      : [];
+    const filter = filterArgFor(request, targets);
+    const filterArgs = filter ? ['--filter', filter] : [];
     const started = await vscode.debug.startDebugging(folder, {
       type: 'opencsharp',
       request: 'launch',

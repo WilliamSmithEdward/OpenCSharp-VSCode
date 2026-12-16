@@ -6,7 +6,7 @@ import type { BlockStmt, Expr, Span, TypeDecl } from './ast';
 import { walk } from './ast';
 import { baseTypeName } from './index';
 import type { Token } from './lexer';
-import type { Doc, LocalBinding, Service } from './service';
+import type { Doc, ScopeLocalsCache, Service } from './service';
 
 export type DiagnosticSeverity = 'error' | 'warning' | 'information' | 'hint';
 
@@ -329,7 +329,7 @@ export function checkDoc(doc: Doc, service: Service, opts: CheckOptions): Proble
   };
 
   let baseObsoleteScope: Set<string> | undefined;
-  const scopeLocalsCache = new Map<number, Map<string, LocalBinding>>();
+  const scopeLocalsCache: ScopeLocalsCache = new Map();
   const getBaseObsoleteScope = (): Set<string> => {
     if (!baseObsoleteScope) {
       baseObsoleteScope = new Set<string>([

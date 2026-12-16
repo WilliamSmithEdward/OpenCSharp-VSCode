@@ -47,8 +47,24 @@ export function discoverTests(info: FileInfo): DiscoveredTest[] {
   return out;
 }
 
-export function buildDotnetTestFilter(fqns: readonly string[]): string {
-  return fqns.map((f) => `FullyQualifiedName~${f}`).join('|');
+const MAX_TEST_FILTER_CHARS = 16_000;
+
+/**
+ * Builds a `dotnet test --filter` expression, capping length below Windows' 32 KB CreateProcess limit.
+ * Returns an empty string when no targets are given or the expression exceeds `maxChars`.
+ */
+export function buildDotnetTestFilter(fqns: readonly string[], maxChars = MAX_TEST_FILTER_CHARS): string {
+  if (fqns.length === 0) return '';
+  const parts: string[] = [];
+  let total = 0;
+  for (const f of fqns) {
+    const seg = `FullyQualifiedName~${f}`;
+    const addLen = seg.length + (parts.length > 0 ? 1 : 0);
+    if (total + addLen > maxChars) return '';
+    parts.push(seg);
+    total += addLen;
+  }
+  return parts.join('|');
 }
 
 const TRX_ENTITIES: Record<string, string> = {

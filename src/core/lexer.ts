@@ -408,10 +408,12 @@ export function lex(src: string, defines?: ReadonlySet<string>): LexResult {
       comments.push({ kind: 'directive', text, start, end: i });
       if (activeDefines) {
         const trimmed = text.slice(1).trim();
-        if (/^define\s+([A-Za-z_][A-Za-z0-9_]*)/.test(trimmed)) {
-          if (isActive()) activeDefines.add(trimmed.split(/\s+/)[1]);
-        } else if (/^undef\s+([A-Za-z_][A-Za-z0-9_]*)/.test(trimmed)) {
-          if (isActive()) activeDefines.delete(trimmed.split(/\s+/)[1]);
+        const defM = /^define\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trimmed);
+        const undefM = defM ? null : /^undef\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trimmed);
+        if (defM) {
+          if (isActive()) activeDefines.add(defM[1]);
+        } else if (undefM) {
+          if (isActive()) activeDefines.delete(undefM[1]);
         } else if (/^if\b/.test(trimmed)) {
           const parentActive = isActive();
           const cond = parentActive && evalPreprocessorExpr(trimmed.slice(2), activeDefines);

@@ -697,11 +697,22 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       await refreshSdk();
       return;
     }
+    const tryWriteGlobalJson = async (filePath: string, content: string): Promise<boolean> => {
+      try {
+        await writeFile(filePath, content, 'utf8');
+        return true;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(vscode.l10n.t('Failed to update global.json: {0}', detail));
+        return false;
+      }
+    };
+
     if (picked.action === 'reset') {
       const cfgTarget = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
       await vscode.workspace.getConfiguration('opencsharp').update('dotnet.executable', undefined, cfgTarget);
       if (globalJsonPath && existingGlobalJson && pinnedVer) {
-        await writeFile(globalJsonPath, updateGlobalJson(existingGlobalJson, undefined), 'utf8');
+        if (!await tryWriteGlobalJson(globalJsonPath, updateGlobalJson(existingGlobalJson, undefined))) return;
       }
       await refreshSdk();
       void vscode.window.setStatusBarMessage(vscode.l10n.t('Reset .NET SDK selection to auto-detect'), 2500);
@@ -716,7 +727,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       }
       const nextVer = await detectDotnetVersion(chosen.executable, folder?.uri.fsPath);
       if (nextVer !== chosen.version && globalJsonPath) {
-        await writeFile(globalJsonPath, updateGlobalJson(existingGlobalJson, chosen.version), 'utf8');
+        if (!await tryWriteGlobalJson(globalJsonPath, updateGlobalJson(existingGlobalJson, chosen.version))) return;
       }
       await refreshSdk();
       void vscode.window.setStatusBarMessage(vscode.l10n.t('Switched active .NET SDK to {0}', chosen.version), 3000);
@@ -725,6 +736,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   const globalJsonWatcher = vscode.workspace.createFileSystemWatcher('**/global.json');
   let sdkDebounce: ReturnType<typeof setTimeout> | undefined;
+  let treeDebounce: ReturnType<typeof setTimeout> | undefined;
   const scheduleRefreshSdk = (): void => {
     if (disposed) return;
     if (sdkDebounce) clearTimeout(sdkDebounce);
@@ -732,6 +744,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       sdkDebounce = undefined;
       void refreshSdk();
     }, 250);
+  };
+  const scheduleTreeRefresh = (): void => {
+    if (disposed) return;
+    if (treeDebounce) clearTimeout(treeDebounce);
+    treeDebounce = setTimeout(() => {
+      treeDebounce = undefined;
+      if (!disposed) emitter.fire(undefined);
+    }, 150);
   };
 
   const openNugetOrgCmd = vscode.commands.registerCommand('opencsharp.openNugetOrg', (arg?: { name?: string }) => {
@@ -759,7 +779,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     selectDotnetSdkCmd,
     openNugetOrgCmd,
     openCsprojCmd,
-    workspace.onDidChange(() => { if (!disposed) emitter.fire(undefined); }),
+    workspace.onDidChange(scheduleTreeRefresh),
     vscode.commands.registerCommand('opencsharp.runFile', async () => {
       if (!vscode.workspace.isTrusted) {
         void vscode.window.showWarningMessage(vscode.l10n.t('OpenCSharp cannot run .NET commands in an untrusted workspace.'));
@@ -872,6 +892,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       disposed = true;
       sdkRefreshSeq++;
       if (sdkDebounce) { clearTimeout(sdkDebounce); sdkDebounce = undefined; }
+      if (treeDebounce) { clearTimeout(treeDebounce); treeDebounce = undefined; }
       for (const c of activeSdkProbes) killProcessTree(c);
       activeSdkProbes.clear();
       cleanupLooseRunDirs();

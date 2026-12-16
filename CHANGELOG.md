@@ -2,7 +2,9 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
-## Unreleased
+## 1.0.1
+
+Comprehensive stability, memory, crash, ReDoS, process-tree, and IPC hardening release across the C# semantic engine and VS Code providers.
 
 ### Fixed
 - **Memory & Heap Hardening**: Streamed cross-file reference, rename, call hierarchy, dependant, and namespace-move scans in bounded batches with cancellation instead of holding all candidate ASTs in RAM; detached all strings in NuGet XML doc parsing to prevent V8 `SlicedString` pinning of multi-MB `.xml` files; added global NuGet XML size/count caps, in-flight deduplication, and stale stub pruning; fixed leaks from closed non-file/excluded documents, monotonically growing read-ticket maps, append-only implicit global usings, unbounded member caches, and uncleaned loose-file run directories; switched the Settings webview to `retainContextWhenHidden: false`.

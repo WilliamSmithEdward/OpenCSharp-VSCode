@@ -2,6 +2,14 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
+## 1.0.2
+
+OIDC Trusted Publishing release for both the VS Code Marketplace and the Open VSX Registry.
+
+### Changed
+- **OIDC Trusted Publishing**: Automated publishing of the scanned, provenance-attested CI VSIX artifact to both the VS Code Marketplace (`environment: marketplace`) and the Open VSX Registry (`environment: open-vsx`, using pinned `ovsx@1.5.0`) with zero stored publishing tokens.
+- **Tooling & Security Maintenance**: Updated development and CI dependencies (`@vscode/test-cli` and pinned GitHub Actions) and documented OIDC release verification in `AGENTS.md` and `SECURITY.md`.
+
 ## 1.0.1
 
 Comprehensive stability, memory, crash, ReDoS, process-tree, and IPC hardening release across the C# semantic engine and VS Code providers.

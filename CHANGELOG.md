@@ -2,6 +2,11 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
+## Unreleased
+
+### Fixed
+- **Copilot Edits, Diff Snapshots & Stale Diagnostics**: Restricted workspace indexing, diagnostics, and TODO decorations to real editable document schemes (`file`, `untitled`, `vscode-remote`, and active workspace folder schemes) while caching virtual/diff/snapshot/chat documents (`chat-editing-snapshot-text-model:`, `vscode-chat-code-block:`, `git:`) and opened bundled stubs on demand in a `WeakMap` without mutating the symbol index, preventing duplicate findings, stale pre-edit diagnostics, and masked semantic checks during Copilot Edits and Git diffs; guarded `parseOpen` and `flush` against pinning closed `TextDocument`s in `Workspace.open`; pruned stale diagnostics when files are deleted, renamed, excluded, closed, or when `diagnostics.scope` changes; and cleared deleted files plus refreshed `onSave` `dotnet build` diagnostics on external disk changes (excluding `bin`/`obj`).
+
 ## 1.0.2
 
 OIDC Trusted Publishing release for both the VS Code Marketplace and the Open VSX Registry.

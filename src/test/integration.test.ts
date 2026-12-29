@@ -83,6 +83,86 @@ suite('OpenCSharp VS Code integration', () => {
     assert.strictEqual(api.settingsOpen(), true);
   });
 
+  test('ignores virtual snapshot schemes and evaluates live edits and rollbacks cleanly', async () => {
+    const waitFor = async (check: () => boolean, timeoutMs = 2000): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (check()) return true;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return check();
+    };
+
+    const statsBefore = api.stats();
+    const testsBefore = api.testCount();
+    const snapshotScheme = 'chat-editing-snapshot-text-model';
+    let reg: vscode.Disposable | undefined;
+    let activeScheme = snapshotScheme;
+    const snapshotSrc = [
+      'using Xunit;',
+      'namespace Sample;',
+      'public class User { public void Ghost() { int staleUnused = 1; } }',
+      'public class GhostTests { [Fact] public void ShouldNotBeIndexed() { int x = 1; } }',
+    ].join('\n');
+    const provider: vscode.TextDocumentContentProvider = { provideTextDocumentContent: () => snapshotSrc };
+    try {
+      reg = vscode.workspace.registerTextDocumentContentProvider(snapshotScheme, provider);
+    } catch {
+      activeScheme = 'opencsharp-test-snapshot';
+      reg = vscode.workspace.registerTextDocumentContentProvider(activeScheme, provider);
+    }
+
+    try {
+      const snapUri = vscode.Uri.parse(`${activeScheme}:/GhostSnapshot.cs`);
+      const snapDoc = await vscode.workspace.openTextDocument(snapUri);
+      assert.strictEqual(snapDoc.languageId, 'csharp');
+      await new Promise((r) => setTimeout(r, 250));
+      assert.deepStrictEqual(
+        vscode.languages.getDiagnostics(snapUri),
+        [],
+        'Virtual pre-edit snapshot documents must not emit duplicate or stale diagnostics',
+      );
+      assert.strictEqual(api.stats().files, statsBefore.files, 'Virtual snapshot must not be added to workspace index');
+      assert.strictEqual(api.testCount(), testsBefore, 'Virtual snapshot must not duplicate Test Explorer entries');
+
+      // Live edit -> fix -> rollback lifecycle on a real editable C# document
+      const badCode = 'public class LiveCheck { public void Run() { int unusedVal = 1; } }\n';
+      const fixedCode = 'public class LiveCheck { public int Run() { int usedVal = 1; return usedVal; } }\n';
+      const doc = await vscode.workspace.openTextDocument({ language: 'csharp', content: badCode });
+      await vscode.window.showTextDocument(doc);
+      assert.ok(
+        await waitFor(() => vscode.languages.getDiagnostics(doc.uri).some((d) => d.code === 'unused-variable')),
+        'Initial real document should report unused-variable diagnostic',
+      );
+
+      // Apply new edit (Copilot fixes the issue)
+      const fixEdit = new vscode.WorkspaceEdit();
+      fixEdit.replace(doc.uri, new vscode.Range(0, 0, doc.lineCount, 0), fixedCode);
+      await vscode.workspace.applyEdit(fixEdit);
+      assert.ok(
+        await waitFor(() => vscode.languages.getDiagnostics(doc.uri).length === 0),
+        'Fixed edit must clear stale diagnostic immediately',
+      );
+
+      // Roll back the edit (user clicks Undo/Rollback)
+      const rollbackEdit = new vscode.WorkspaceEdit();
+      rollbackEdit.replace(doc.uri, new vscode.Range(0, 0, doc.lineCount, 0), badCode);
+      await vscode.workspace.applyEdit(rollbackEdit);
+      assert.ok(
+        await waitFor(() => vscode.languages.getDiagnostics(doc.uri).some((d) => d.code === 'unused-variable')),
+        'Rolled-back document must re-evaluate and restore the diagnostic',
+      );
+
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      assert.ok(
+        await waitFor(() => vscode.languages.getDiagnostics(doc.uri).length === 0),
+        'Closed untitled document diagnostics must be pruned',
+      );
+    } finally {
+      reg.dispose();
+    }
+  });
+
   test('has no unresolved %key% placeholders in package.json', () => {
     const root = join(__dirname, '../..');
     const pkg = readFileSync(join(root, 'package.json'), 'utf8');

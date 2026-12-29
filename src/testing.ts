@@ -9,7 +9,7 @@ import * as vscode from 'vscode';
 import { buildDotnetTestFilter, discoverTests, parseTrx } from './core/testrunner';
 import { splitCommandArgs } from './core/tools';
 import { activeFolder, dotnetEnvFor, ensureDotnetSdk, killProcessTree } from './launchpad';
-import { rangeOf, readFileBounded, type Workspace } from './workspace';
+import { isRealDocumentUri, rangeOf, readFileBounded, type Workspace } from './workspace';
 
 const MAX_TRX_BYTES = 32 * 1024 * 1024;
 
@@ -288,7 +288,7 @@ export function registerTesting(workspace: Workspace): TestingController {
       workspace.onDidChange(() => refresh()),
       workspace.onDidChangeDeclarations(scheduleRefresh),
       vscode.workspace.onDidOpenTextDocument((doc) => {
-        if (doc.languageId === 'csharp') {
+        if (doc.languageId === 'csharp' && isRealDocumentUri(doc.uri)) {
           const info = workspace.index.files.get(doc.uri.toString());
           if (info && discoverTests(info).length > 0) refresh(true);
         }

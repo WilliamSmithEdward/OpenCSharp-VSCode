@@ -24,6 +24,25 @@ export interface Doc {
   info: FileInfo;
 }
 
+const REAL_DOCUMENT_SCHEMES = new Set(['file', 'untitled', 'vscode-remote']);
+
+/**
+ * True for real editable workspace document schemes (`file`, `untitled`, `vscode-remote`,
+ * or any active workspace folder scheme). Excludes virtual diff, snapshot, and preview models
+ * (such as Copilot Edits `chat-editing-snapshot-text-model:`, `chat-editing-text-model:`,
+ * `vscode-chat-code-block:`, `git:`, `gitfs:`, and diff panes) so pre-edit snapshots never
+ * pollute the workspace index or emit duplicate/stale diagnostics alongside the working file.
+ */
+export function isRealDocumentScheme(scheme: string, workspaceSchemes?: Iterable<string>): boolean {
+  if (REAL_DOCUMENT_SCHEMES.has(scheme)) return true;
+  if (workspaceSchemes) {
+    for (const s of workspaceSchemes) {
+      if (s === scheme) return true;
+    }
+  }
+  return false;
+}
+
 export function openDoc(uri: string, src: string, isStub = false, defines?: ReadonlySet<string>): Doc {
   const { ast, tokens, comments, errors } = parse(src, defines);
   const info = extractSymbols(uri, src, ast, comments, isStub);

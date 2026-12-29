@@ -371,6 +371,34 @@ export class Workspace implements vscode.Disposable {
           fireChanged();
         }
       }),
+      vscode.workspace.onDidRenameFiles((e) => {
+        if (this.disposed) return;
+        let pruned = false;
+        for (const { oldUri, newUri } of e.files) {
+          if (this.forgetPrefix(oldUri.toString())) pruned = true;
+          if (this.isIndexable(newUri)) {
+            fromDisk(newUri);
+          } else if (!this.excluded(newUri)) {
+            if (created.size + deleted.size >= MAX_WATCH_BURST) {
+              burstRescan = true;
+              created.clear();
+              deleted.clear();
+            } else if (!burstRescan) {
+              created.add(newUri.toString());
+            }
+            scheduleSettle();
+          }
+        }
+        if (pruned) fireChanged();
+      }),
+      vscode.workspace.onDidDeleteFiles((e) => {
+        if (this.disposed) return;
+        let pruned = false;
+        for (const uri of e.files) {
+          if (this.forgetPrefix(uri.toString())) pruned = true;
+        }
+        if (pruned) fireChanged();
+      }),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (!this.disposed && e.affectsConfiguration('opencsharp.index')) {
           this.excludes.clear();
@@ -565,6 +593,8 @@ export class Workspace implements vscode.Disposable {
     this.stale.clear();
     for (const document of toProcess) {
       if (!document.isClosed && document.languageId === 'csharp' && isRealDocumentUri(document.uri) && !this.isStubUri(document.uri)) {
+        const cached = this.open.get(document.uri.toString());
+        if (cached && cached.version === document.version) continue;
         this.parseOpen(document);
       }
     }
@@ -628,6 +658,37 @@ export class Workspace implements vscode.Disposable {
     this.reads.delete(key);
     this.index.delete(key);
     this.words.delete(key);
+  }
+
+  /** Removes an exact URI and any nested child URIs (e.g. after a folder rename or delete). */
+  private forgetPrefix(uriStr: string): boolean {
+    const rawPrefix = uriStr.replace(/\/+$/, '');
+    const matchTarget = process.platform === 'win32' ? rawPrefix.toLowerCase() : rawPrefix;
+    const matchPrefix = `${matchTarget}/`;
+    const matches = (k: string): boolean => {
+      const cmp = process.platform === 'win32' ? k.toLowerCase() : k;
+      return cmp === matchTarget || cmp.startsWith(matchPrefix);
+    };
+    let removed = false;
+    for (const key of [...this.open.keys()]) {
+      if (matches(key)) {
+        this.open.delete(key);
+        removed = true;
+      }
+    }
+    for (const key of [...this.index.files.keys()]) {
+      if (!this.stubs.has(key) && matches(key)) {
+        this.forget(key);
+        removed = true;
+      }
+    }
+    for (const key of [...this.words.keys()]) {
+      if (matches(key)) {
+        this.words.delete(key);
+        removed = true;
+      }
+    }
+    return removed;
   }
 
   private pruneNugetStubs(): void {

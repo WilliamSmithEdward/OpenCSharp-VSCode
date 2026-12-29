@@ -930,6 +930,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 17. CodeLens (defers closed-file disk I/O to `resolveCodeLens` so only visible lenses read disk)
     vscode.languages.registerCodeLensProvider(SELECTOR, {
       provideCodeLenses(document) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         const opts = {
           references: cfg.get<boolean>('codeLens.references', true),
@@ -1062,7 +1063,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const doc = workspace.doc(document);
         if (!doc.src) return [];
         const openByUri = new Map<string, vscode.TextDocument>();
-        for (const td of vscode.workspace.textDocuments) openByUri.set(td.uri.toString(), td);
+        for (const td of vscode.workspace.textDocuments) {
+          if (!td.isClosed && isRealDocumentUri(td.uri)) openByUri.set(td.uri.toString(), td);
+        }
         const out: vscode.DocumentLink[] = [];
         for (const l of documentLinks(doc)) {
           if (out.length >= MAX_DOC_LINKS) break;
@@ -1106,6 +1109,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 21. Code Actions
     vscode.languages.registerCodeActionsProvider(SELECTOR, {
       provideCodeActions(document, range, context) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const doc = workspace.doc(document);
         if (!doc.src) return [];
         const codes = context.diagnostics
@@ -1143,6 +1147,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 22. Rename
     vscode.languages.registerRenameProvider(SELECTOR, {
       prepareRename(document, position) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) {
+          throw new Error('Cannot rename this symbol.');
+        }
         const doc = workspace.doc(document);
         if (!doc.src) throw new Error('Cannot rename this symbol.');
         const res = workspace.service.resolve(doc, document.offsetAt(position));
@@ -1152,6 +1159,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         return rangeOf(doc, res.span);
       },
       async provideRenameEdits(document, position, newName, token) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return undefined;
         if (!/^@?[A-Za-z_][A-Za-z0-9_]*$/.test(newName) || (!newName.startsWith('@') && KEYWORDS.has(newName))) {
           throw new Error(`'${newName}' is not a valid C# identifier.`);
         }

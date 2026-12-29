@@ -218,11 +218,35 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       void analyseFolder(folder);
     }, 500));
   };
+  const deleteUnderUri = (targetUri: vscode.Uri): void => {
+    const raw = targetUri.toString().replace(/\/+$/, '');
+    const matchTarget = process.platform === 'win32' ? raw.toLowerCase() : raw;
+    const matchPrefix = `${matchTarget}/`;
+    const toDelete: vscode.Uri[] = [];
+    collection.forEach((uri) => {
+      const cmp = process.platform === 'win32' ? uri.toString().toLowerCase() : uri.toString();
+      if (cmp === matchTarget || cmp.startsWith(matchPrefix)) toDelete.push(uri);
+    });
+    for (const uri of toDelete) collection.delete(uri);
+  };
+
   const onDiskChange = csWatcher.onDidChange(scheduleDiskBuild);
   const onDiskCreate = csWatcher.onDidCreate(scheduleDiskBuild);
   const onDiskDelete = csWatcher.onDidDelete((uri) => {
-    collection.delete(uri);
+    deleteUnderUri(uri);
     scheduleDiskBuild(uri);
+  });
+  const onDeleteFiles = vscode.workspace.onDidDeleteFiles((e) => {
+    for (const uri of e.files) {
+      deleteUnderUri(uri);
+      scheduleDiskBuild(uri);
+    }
+  });
+  const onRenameFiles = vscode.workspace.onDidRenameFiles((e) => {
+    for (const { oldUri, newUri } of e.files) {
+      deleteUnderUri(oldUri);
+      scheduleDiskBuild(newUri);
+    }
   });
 
   const cmd = vscode.commands.registerCommand('opencsharp.analyseWorkspace', () => void analyseWorkspace());
@@ -244,6 +268,8 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       onDiskChange,
       onDiskCreate,
       onDiskDelete,
+      onDeleteFiles,
+      onRenameFiles,
       onSave,
       cmd,
     ],

@@ -101,7 +101,7 @@ suite('OpenCSharp VS Code integration', () => {
     const snapshotSrc = [
       'using Xunit;',
       'namespace Sample;',
-      'public class User { public void Ghost() { int staleUnused = 1; } }',
+      'public class User { public static void Main() { int staleUnused = 1; } }',
       'public class GhostTests { [Fact] public void ShouldNotBeIndexed() { int x = 1; } }',
     ].join('\n');
     const provider: vscode.TextDocumentContentProvider = { provideTextDocumentContent: () => snapshotSrc };
@@ -121,6 +121,18 @@ suite('OpenCSharp VS Code integration', () => {
         vscode.languages.getDiagnostics(snapUri),
         [],
         'Virtual pre-edit snapshot documents must not emit duplicate or stale diagnostics',
+      );
+      const snapLenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', snapUri, 100);
+      assert.deepStrictEqual(snapLenses, [], 'Virtual snapshot must not emit Run/Debug or reference CodeLenses');
+      const snapActions = await vscode.commands.executeCommand<vscode.CodeAction[]>(
+        'vscode.executeCodeActionProvider',
+        snapUri,
+        new vscode.Range(2, 0, 2, 10),
+      );
+      assert.deepStrictEqual(
+        (snapActions ?? []).filter((a) => a.edit !== undefined),
+        [],
+        'Virtual snapshot must not offer OpenCSharp edit code actions',
       );
       assert.strictEqual(api.stats().files, statsBefore.files, 'Virtual snapshot must not be added to workspace index');
       assert.strictEqual(api.testCount(), testsBefore, 'Virtual snapshot must not duplicate Test Explorer entries');

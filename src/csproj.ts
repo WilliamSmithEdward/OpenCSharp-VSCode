@@ -26,7 +26,7 @@ export function registerCsProj(workspace?: Workspace): vscode.Disposable[] {
 
   const codeLens = vscode.languages.registerCodeLensProvider(csprojSelector, {
     provideCodeLenses(document) {
-      if (!vscode.workspace.isTrusted) return [];
+      if (!vscode.workspace.isTrusted || document.uri.scheme !== 'file') return [];
       const top = new vscode.Range(0, 0, 0, 0);
       const arg = { dir: dirname(document.uri.fsPath), proj: workspace?.index.projects.get(document.uri.toString()) };
       const info = arg.proj ?? parseCached(document);

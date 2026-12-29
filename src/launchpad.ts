@@ -13,7 +13,7 @@ import {
 import { KEYWORDS } from './core/lexer';
 import { namespaceForPath } from './core/move';
 import { parseDotnetListSdks, parseGlobalJson, standardDotnetCandidates, updateGlobalJson } from './core/sdk';
-import { readFileBounded, type Workspace } from './workspace';
+import { isRealDocumentUri, readFileBounded, type Workspace } from './workspace';
 
 const MAX_GLOBAL_JSON_BYTES = 262_144;
 const activeSdkProbes = new Set<ChildProcess>();
@@ -266,7 +266,7 @@ export function defaultProjectDir(workspace: Workspace, arg?: unknown): string |
 /** Saves any dirty C# / project files before building, running, or debugging so stale code is never executed. */
 export async function saveDirtyCSharpFiles(): Promise<void> {
   const dirty = vscode.workspace.textDocuments.filter((d) =>
-    d.isDirty && d.uri.scheme === 'file'
+    !d.isClosed && d.isDirty && d.uri.scheme === 'file'
     && (d.languageId === 'csharp' || /\.(?:cs|csproj|props|targets|razor|cshtml)$/i.test(d.uri.fsPath))
   );
   await Promise.all(dirty.map((d) => d.save()));
@@ -786,7 +786,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
         return;
       }
       const ed = vscode.window.activeTextEditor;
-      if (!ed || ed.document.languageId !== 'csharp') {
+      if (!ed || ed.document.languageId !== 'csharp' || !isRealDocumentUri(ed.document.uri)) {
         void vscode.window.showInformationMessage(vscode.l10n.t('Open a C# file to run it.'));
         return;
       }
@@ -863,7 +863,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
       }
       // No `.csproj` in workspace: seamlessly run the active C# file instead
       const ed = vscode.window.activeTextEditor;
-      if (ed && ed.document.languageId === 'csharp') {
+      if (ed && ed.document.languageId === 'csharp' && isRealDocumentUri(ed.document.uri)) {
         const prepared = await prepareLooseFileRun(ed.document, sdk.version);
         await runDotnetTask('Run C# File', prepared.args, undefined, prepared.cwd);
         return;

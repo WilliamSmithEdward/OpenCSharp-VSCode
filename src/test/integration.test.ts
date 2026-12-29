@@ -1,5 +1,5 @@
 import * as assert from 'node:assert';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import type { OpenCSharpApi } from '../extension';
@@ -134,8 +134,35 @@ suite('OpenCSharp VS Code integration', () => {
         [],
         'Virtual snapshot must not offer OpenCSharp edit code actions',
       );
+      const snapFormat = await vscode.commands.executeCommand<vscode.TextEdit[]>(
+        'vscode.executeFormatDocumentProvider',
+        snapUri,
+        { tabSize: 4, insertSpaces: true },
+      );
+      assert.deepStrictEqual(snapFormat ?? [], [], 'Virtual snapshot must not return formatting edits');
       assert.strictEqual(api.stats().files, statsBefore.files, 'Virtual snapshot must not be added to workspace index');
       assert.strictEqual(api.testCount(), testsBefore, 'Virtual snapshot must not duplicate Test Explorer entries');
+
+      // Opening an excluded generated file under `obj/` must support read-only symbols without entering the workspace index
+      const wsFolder = vscode.workspace.workspaceFolders?.[0];
+      assert.ok(wsFolder, 'Integration test workspace folder should be open');
+      const objDir = join(wsFolder.uri.fsPath, 'obj');
+      const hadObjDir = existsSync(objDir);
+      const genDir = join(objDir, 'Debug');
+      const genFile = join(genDir, 'OpenCSharpExcludeCheck.g.cs');
+      mkdirSync(genDir, { recursive: true });
+      writeFileSync(genFile, 'namespace Generated; public class ExcludedGen { public void Ping() { int u = 1; } }\n', 'utf8');
+      try {
+        const excludedUri = vscode.Uri.file(genFile);
+        const excludedDoc = await vscode.workspace.openTextDocument(excludedUri);
+        const excludedSyms = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', excludedDoc.uri);
+        assert.ok(Array.isArray(excludedSyms) && excludedSyms.length > 0, 'Opened excluded file should still provide document symbols');
+        await new Promise((r) => setTimeout(r, 200));
+        assert.deepStrictEqual(vscode.languages.getDiagnostics(excludedUri), [], 'Excluded generated file must not emit diagnostics');
+        assert.strictEqual(api.stats().files, statsBefore.files, 'Opening an excluded obj/ file must not pollute the workspace index');
+      } finally {
+        rmSync(hadObjDir ? genFile : objDir, { recursive: true, force: true });
+      }
 
       // Live edit -> fix -> rollback lifecycle on a real editable C# document
       const badCode = 'public class LiveCheck { public void Run() { int unusedVal = 1; } }\n';

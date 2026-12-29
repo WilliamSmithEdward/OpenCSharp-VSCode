@@ -180,18 +180,35 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     return undefined;
   };
 
-  const lastSaveByFolder = new Map<string, number>();
+  const normUriKey = (uri: vscode.Uri): string => (process.platform === 'win32' ? uri.toString().toLowerCase() : uri.toString());
+  const isBuildRelevantUri = (uri: vscode.Uri): boolean => {
+    const p = uri.path.toLowerCase();
+    return p.endsWith('.cs') || p.endsWith('.csproj') || p.endsWith('/directory.build.props') || p.endsWith('/directory.packages.props');
+  };
+  const isBuildRelevantDoc = (doc: vscode.TextDocument): boolean => (
+    doc.languageId === 'csharp' || isBuildRelevantUri(doc.uri)
+  );
+  const lastSaveByUri = new Map<string, number>();
   const diskBuildTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+  const pruneOldSaves = (now: number): void => {
+    if (lastSaveByUri.size <= 64) return;
+    for (const [k, ts] of lastSaveByUri) {
+      if (now - ts >= 5000) lastSaveByUri.delete(k);
+    }
+  };
+
   const onSave = vscode.workspace.onDidSaveTextDocument((doc) => {
-    if (doc.languageId !== 'csharp' || doc.uri.scheme !== 'file' || !vscode.workspace.isTrusted) return;
+    if (doc.uri.scheme !== 'file' || !isBuildRelevantDoc(doc) || !vscode.workspace.isTrusted) return;
     if (workspace?.excluded(doc.uri) || workspace?.isStubUri(doc.uri)) return;
     const mode = vscode.workspace.getConfiguration('opencsharp', doc.uri).get<string>('build.run', 'never');
     if (mode === 'onSave') {
       const folder = vscode.workspace.getWorkspaceFolder(doc.uri);
       if (folder) {
+        const now = Date.now();
+        pruneOldSaves(now);
+        lastSaveByUri.set(normUriKey(doc.uri), now);
         const fKey = folder.uri.toString();
-        lastSaveByFolder.set(fKey, Date.now());
         const pending = diskBuildTimers.get(fKey);
         if (pending) { clearTimeout(pending); diskBuildTimers.delete(fKey); }
         void analyseFolder(folder);
@@ -199,22 +216,24 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     }
   });
 
-  const csWatcher = vscode.workspace.createFileSystemWatcher('**/*.cs');
-  const scheduleDiskBuild = (uri: vscode.Uri): void => {
+  const csWatcher = vscode.workspace.createFileSystemWatcher('**/*.{cs,csproj,props}');
+  const scheduleDiskBuild = (uri: vscode.Uri, allowFolderEvent = false): void => {
     if (disposed || uri.scheme !== 'file' || !vscode.workspace.isTrusted) return;
+    if (!allowFolderEvent && !isBuildRelevantUri(uri)) return;
     if (workspace?.excluded(uri) || workspace?.isStubUri(uri)) return;
     const folder = vscode.workspace.getWorkspaceFolder(uri);
     if (!folder) return;
     const mode = vscode.workspace.getConfiguration('opencsharp', uri).get<string>('build.run', 'never');
     if (mode !== 'onSave') return;
+    const uKey = normUriKey(uri);
+    if (!allowFolderEvent && Date.now() - (lastSaveByUri.get(uKey) ?? 0) < 1500) return;
     const fKey = folder.uri.toString();
-    if (Date.now() - (lastSaveByFolder.get(fKey) ?? 0) < 1500) return;
     const prev = diskBuildTimers.get(fKey);
     if (prev) clearTimeout(prev);
     diskBuildTimers.set(fKey, setTimeout(() => {
       diskBuildTimers.delete(fKey);
       if (disposed || !vscode.workspace.isTrusted) return;
-      if (Date.now() - (lastSaveByFolder.get(fKey) ?? 0) < 1500) return;
+      if (!allowFolderEvent && Date.now() - (lastSaveByUri.get(uKey) ?? 0) < 1500) return;
       void analyseFolder(folder);
     }, 500));
   };
@@ -230,22 +249,23 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
     for (const uri of toDelete) collection.delete(uri);
   };
 
-  const onDiskChange = csWatcher.onDidChange(scheduleDiskBuild);
-  const onDiskCreate = csWatcher.onDidCreate(scheduleDiskBuild);
+  const onDiskChange = csWatcher.onDidChange((uri) => scheduleDiskBuild(uri));
+  const onDiskCreate = csWatcher.onDidCreate((uri) => scheduleDiskBuild(uri));
   const onDiskDelete = csWatcher.onDidDelete((uri) => {
+    if (!isBuildRelevantUri(uri)) return;
     deleteUnderUri(uri);
     scheduleDiskBuild(uri);
   });
   const onDeleteFiles = vscode.workspace.onDidDeleteFiles((e) => {
     for (const uri of e.files) {
       deleteUnderUri(uri);
-      scheduleDiskBuild(uri);
+      scheduleDiskBuild(uri, true);
     }
   });
   const onRenameFiles = vscode.workspace.onDidRenameFiles((e) => {
     for (const { oldUri, newUri } of e.files) {
       deleteUnderUri(oldUri);
-      scheduleDiskBuild(newUri);
+      scheduleDiskBuild(newUri, true);
     }
   });
 
@@ -257,7 +277,7 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
         disposed = true;
         for (const t of diskBuildTimers.values()) clearTimeout(t);
         diskBuildTimers.clear();
-        lastSaveByFolder.clear();
+        lastSaveByUri.clear();
         for (const c of activeChildren) killProcessTree(c);
         activeChildren.clear();
         activeByFolder.clear();

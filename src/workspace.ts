@@ -225,9 +225,11 @@ export class Workspace implements vscode.Disposable {
     const created = new Set<string>();
     let settle: ReturnType<typeof setTimeout> | undefined;
     let burstRescan = false;
+    const normUri = (u: string): string => (process.platform === 'win32' ? u.toLowerCase() : u);
     const within = (folders: Set<string>, uri: string): boolean => {
-      for (let slash = uri.lastIndexOf('/'); slash > 0; slash = uri.lastIndexOf('/', slash - 1)) {
-        if (folders.has(uri.slice(0, slash))) return true;
+      const target = normUri(uri);
+      for (let slash = target.lastIndexOf('/'); slash > 0; slash = target.lastIndexOf('/', slash - 1)) {
+        if (folders.has(target.slice(0, slash))) return true;
       }
       return false;
     };
@@ -242,17 +244,18 @@ export class Workspace implements vscode.Disposable {
         return;
       }
       let dirty = false;
-      const gone = new Set(deleted);
+      const gone = new Set([...deleted].map(normUri));
       deleted.clear();
       for (const key of [...this.index.files.keys()]) {
-        if (within(gone, key) && !this.open.has(key)) {
+        if (!this.stubs.has(key) && within(gone, key) && !this.open.has(key)) {
           this.forget(key);
           dirty = true;
         }
       }
       const uris = new Set(created);
+      const urisNorm = new Set([...uris].map(normUri));
       created.clear();
-      for (const uri of [...uris].filter((t) => !within(uris, t)).map((t) => vscode.Uri.parse(t))) {
+      for (const uri of [...uris].filter((t) => !within(urisNorm, t)).map((t) => vscode.Uri.parse(t))) {
         if (this.disposed) return;
         const st = await Promise.resolve(vscode.workspace.fs.stat(uri)).catch(() => undefined);
         if (this.disposed) return;
@@ -355,6 +358,7 @@ export class Workspace implements vscode.Disposable {
           && e.document.languageId === 'csharp'
           && isRealDocumentUri(e.document.uri)
           && !this.isStubUri(e.document.uri)
+          && !this.excluded(e.document.uri)
         ) {
           this.stale.add(e.document);
         }
@@ -364,7 +368,7 @@ export class Workspace implements vscode.Disposable {
         this.open.delete(key);
         this.stale.delete(document);
         if (this.disposed || !isRealDocumentUri(document.uri) || this.isStubUri(document.uri)) return;
-        if (document.languageId === 'csharp' && document.uri.scheme === 'file' && !this.excluded(document.uri)) {
+        if (document.languageId === 'csharp' && document.uri.scheme !== 'untitled' && !this.excluded(document.uri)) {
           void this.indexFile(document.uri, this.maxFileSize(document.uri)).then(fireChanged);
         } else if (this.index.files.has(key) || this.words.has(key)) {
           this.forget(key);
@@ -592,7 +596,13 @@ export class Workspace implements vscode.Disposable {
     const toProcess = [...this.stale];
     this.stale.clear();
     for (const document of toProcess) {
-      if (!document.isClosed && document.languageId === 'csharp' && isRealDocumentUri(document.uri) && !this.isStubUri(document.uri)) {
+      if (
+        !document.isClosed
+        && document.languageId === 'csharp'
+        && isRealDocumentUri(document.uri)
+        && !this.isStubUri(document.uri)
+        && !this.excluded(document.uri)
+      ) {
         const cached = this.open.get(document.uri.toString());
         if (cached && cached.version === document.version) continue;
         this.parseOpen(document);
@@ -603,8 +613,9 @@ export class Workspace implements vscode.Disposable {
   doc(document: vscode.TextDocument): Doc {
     const key = document.uri.toString();
     const stub = this.isStubUri(document.uri);
-    if (this.disposed || !isRealDocumentUri(document.uri) || stub) {
-      // Cache virtual/diff/snapshot/chat models and opened bundled stubs on demand without polluting the workspace index
+    const excluded = !stub && this.excluded(document.uri);
+    if (this.disposed || !isRealDocumentUri(document.uri) || stub || excluded) {
+      // Cache virtual/diff/snapshot/chat models, opened bundled stubs, and excluded files on demand without polluting the workspace index
       const vCached = this.virtualDocs.get(document);
       if (vCached && vCached.version === document.version) {
         return vCached.doc;
@@ -629,7 +640,7 @@ export class Workspace implements vscode.Disposable {
     const key = document.uri.toString();
     const src = document.getText();
     const openLimit = Math.max(this.maxFileSize(document.uri), MAX_OPEN_DOC_BYTES);
-    if (document.isClosed || this.disposed || !isRealDocumentUri(document.uri) || this.isStubUri(document.uri)) {
+    if (document.isClosed || this.disposed || !isRealDocumentUri(document.uri) || this.isStubUri(document.uri) || this.excluded(document.uri)) {
       return src.length > openLimit ? emptyDoc(key) : openDoc(key, src, this.isStubUri(document.uri), this.activeDefines(document.uri));
     }
     if (src.length > openLimit) {
@@ -868,7 +879,8 @@ export class Workspace implements vscode.Disposable {
         this.words.set(key, wordFilter(text));
       }
     } catch (err) {
-      if (!this.disposed && !isStub && err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') {
+      const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (!this.disposed && !isStub && (code === 'ENOENT' || code === 'FileNotFound')) {
         this.forget(key);
       }
     } finally {
@@ -917,9 +929,12 @@ export class Workspace implements vscode.Disposable {
       if (aborted()) return;
       this.pruneNugetStubs();
 
-      // 3. Index open real C# documents immediately (skipping virtual diff/snapshot/chat models and stubs)
+      // 3. Index open real C# documents immediately (skipping virtual diff/snapshot/chat models, stubs, and excluded files)
+      for (const key of [...this.open.keys()]) {
+        if (this.excluded(vscode.Uri.parse(key))) this.open.delete(key);
+      }
       for (const td of vscode.workspace.textDocuments) {
-        if (!td.isClosed && td.languageId === 'csharp' && isRealDocumentUri(td.uri) && !this.isStubUri(td.uri)) {
+        if (!td.isClosed && td.languageId === 'csharp' && isRealDocumentUri(td.uri) && !this.isStubUri(td.uri) && !this.excluded(td.uri)) {
           this.parseOpen(td);
         }
       }

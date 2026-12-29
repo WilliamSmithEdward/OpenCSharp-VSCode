@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { parseSpeedscope, type ParsedProfile, type ProfileFunc } from './core/profile';
-import { readFileBounded } from './workspace';
+import { isRealDocumentUri, readFileBounded } from './workspace';
 
 const MAX_PROFILE_BYTES = 50 * 1024 * 1024;
 const MAX_PROFILE_DECORATIONS = 500;
@@ -48,7 +48,7 @@ export function registerProfiler(): ProfilerController {
     if (disposed) return;
     shown.clear();
     for (const editor of vscode.window.visibleTextEditors) {
-      if (!profile || editor.document.languageId !== 'csharp') {
+      if (!profile || editor.document.isClosed || editor.document.languageId !== 'csharp' || !isRealDocumentUri(editor.document.uri)) {
         editor.setDecorations(deco, []);
         continue;
       }

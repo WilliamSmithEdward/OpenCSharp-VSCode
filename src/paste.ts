@@ -3,7 +3,7 @@
  */
 import * as vscode from 'vscode';
 import { pasteUsingEdits } from './core/paste';
-import { rangeOf, type Workspace } from './workspace';
+import { isRealDocumentUri, rangeOf, type Workspace } from './workspace';
 
 export interface PasteController {
   disposables: vscode.Disposable[];
@@ -33,6 +33,9 @@ export function registerPaste(workspace: Workspace): PasteController {
       _ranges: readonly vscode.Range[],
       dataTransfer: vscode.DataTransfer,
     ) {
+      if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) {
+        return undefined;
+      }
       if (!vscode.workspace.getConfiguration('opencsharp', document.uri).get<boolean>('paste.addUsings', true)) {
         return undefined;
       }
@@ -42,7 +45,7 @@ export function registerPaste(workspace: Workspace): PasteController {
       const mimeUri = await dataTransfer.get(MIME)?.asString();
       const sourceUri = mimeUri || lastCopyUri;
       if (!sourceUri || sourceUri === document.uri.toString()) return undefined;
-      const fromTextDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === sourceUri);
+      const fromTextDoc = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === sourceUri);
       if (!fromTextDoc) return undefined;
       const fromDoc = workspace.doc(fromTextDoc);
       const toDoc = workspace.doc(document);

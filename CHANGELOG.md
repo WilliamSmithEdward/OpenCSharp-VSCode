@@ -2,7 +2,9 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
-## Unreleased
+## 1.0.4
+
+Fixes workspace vs bundled stub symbol count reporting in Launchpad, the status bar tooltip, and the output log.
 
 ### Fixed
 - **Workspace Index Symbol Count**: Tracked workspace top-level symbols separately from bundled `.NET` BCL and NuGet stub symbols (`workspaceSymbolCount`) so the Launchpad index row, status bar tooltip, and output log report `0 files, 0 symbols` when no workspace files are open (with stub symbol counts shown separately in the tooltip and log), and refreshed Launchpad counts live when declarations change.

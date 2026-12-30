@@ -21,7 +21,7 @@ import {
 import type { Sym } from './core/symbols';
 import { versionErrors } from './core/versions';
 import type { ToolsController } from './tools';
-import { decodeSource, offsetOf, rangeOf, readFileBounded, type Text, type Workspace } from './workspace';
+import { decodeSource, isRealDocumentUri, offsetOf, rangeOf, readFileBounded, type Text, type Workspace } from './workspace';
 
 export const SELECTOR: vscode.DocumentSelector = { language: 'csharp' };
 
@@ -95,7 +95,7 @@ export function registerTodos(workspace: Workspace): { disposables: vscode.Dispo
   });
 
   const update = (editor: vscode.TextEditor | undefined): void => {
-    if (disposed || !editor || editor.document.languageId !== 'csharp') return;
+    if (disposed || !editor || editor.document.isClosed || editor.document.languageId !== 'csharp' || !isRealDocumentUri(editor.document.uri) || workspace.isStubUri(editor.document.uri)) return;
     const keywords = vscode.workspace.getConfiguration('opencsharp', editor.document.uri)
       .get<string[]>('todo.keywords', ['TODO', 'FIXME', 'HACK', 'XXX', 'BUG']);
     if (keywords.length === 0) {
@@ -141,8 +141,9 @@ export function registerTodos(workspace: Workspace): { disposables: vscode.Dispo
     todoTimers.set(uriKey, setTimeout(() => {
       todoTimers.delete(uriKey);
       if (disposed) return;
-      const ed = vscode.window.visibleTextEditors.find((v) => v.document.uri.toString() === uriKey);
-      if (ed) update(ed);
+      for (const ed of vscode.window.visibleTextEditors) {
+        if (ed.document.uri.toString() === uriKey) update(ed);
+      }
     }, 150));
   };
 
@@ -157,8 +158,11 @@ export function registerTodos(workspace: Workspace): { disposables: vscode.Dispo
         shown.clear();
       }),
       vscode.window.onDidChangeActiveTextEditor(update),
+      vscode.window.onDidChangeVisibleTextEditors((editors) => {
+        for (const ed of editors) update(ed);
+      }),
       vscode.workspace.onDidChangeTextDocument((e) => {
-        if (disposed || e.document.languageId !== 'csharp') return;
+        if (disposed || e.contentChanges.length === 0 || e.document.languageId !== 'csharp' || !isRealDocumentUri(e.document.uri) || workspace.isStubUri(e.document.uri)) return;
         const key = e.document.uri.toString();
         if (vscode.window.visibleTextEditors.some((v) => v.document.uri.toString() === key)) {
           scheduleTodo(key);
@@ -228,7 +232,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const computeDiagnosticsForDoc = (uri: vscode.Uri, doc: Doc): void => {
     if (disposed) return;
-    if (!doc.src) {
+    if (!isRealDocumentUri(uri) || workspace.isStubUri(uri) || !doc.src) {
       diags.delete(uri);
       return;
     }
@@ -299,9 +303,36 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     diags.set(uri, out);
   };
 
+  const diagTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
   const computeDiagnostics = (document: vscode.TextDocument): void => {
-    if (document.languageId !== 'csharp') return;
+    if (disposed || document.isClosed || document.languageId !== 'csharp') return;
+    const key = document.uri.toString();
+    const pending = diagTimers.get(key);
+    if (pending) { clearTimeout(pending); diagTimers.delete(key); }
+    if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) {
+      diags.delete(document.uri);
+      return;
+    }
     computeDiagnosticsForDoc(document.uri, workspace.doc(document));
+  };
+
+  const pruneStaleDiagnostics = (workspaceScope: boolean): void => {
+    const openUris = new Set(
+      vscode.workspace.textDocuments
+        .filter((d) => !d.isClosed && d.languageId === 'csharp' && isRealDocumentUri(d.uri) && !workspace.isStubUri(d.uri))
+        .map((d) => d.uri.toString()),
+    );
+    const staleUris: vscode.Uri[] = [];
+    diags.forEach((uri) => {
+      const key = uri.toString();
+      if (!isRealDocumentUri(uri) || workspace.isStubUri(uri)) {
+        staleUris.push(uri);
+      } else if (!openUris.has(key) && (!workspaceScope || !workspace.index.files.has(key))) {
+        staleUris.push(uri);
+      }
+    });
+    for (const uri of staleUris) diags.delete(uri);
   };
 
   let wsSweepTicket = 0;
@@ -309,21 +340,41 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   const sweepWorkspaceDiagnostics = async (): Promise<void> => {
     if (disposed) return;
     const scope = vscode.workspace.getConfiguration('opencsharp').get<string>('diagnostics.scope', 'open');
+    pruneStaleDiagnostics(scope === 'workspace');
     if (scope !== 'workspace') return;
     const ticket = ++wsSweepTicket;
-    const openUris = new Set(vscode.workspace.textDocuments.filter((d) => d.languageId === 'csharp').map((d) => d.uri.toString()));
+    const openUris = new Set(
+      vscode.workspace.textDocuments
+        .filter((d) => !d.isClosed && d.languageId === 'csharp' && isRealDocumentUri(d.uri))
+        .map((d) => d.uri.toString()),
+    );
     let processed = 0;
     for (const [uriStr, info] of workspace.index.files) {
       if (disposed || ticket !== wsSweepTicket) return;
       if (info.isStub || openUris.has(uriStr)) continue;
       const uri = vscode.Uri.parse(uriStr);
-      if (uri.scheme !== 'file') continue;
+      if (!isRealDocumentUri(uri) || uri.scheme === 'untitled' || workspace.isStubUri(uri)) continue;
       try {
-        const buf = await readFileBounded(uri.fsPath, workspace.maxFileSize(uri));
-        if (!buf || disposed || ticket !== wsSweepTicket) continue;
-        computeDiagnosticsForDoc(uri, openDoc(uriStr, decodeSource(buf), false, workspace.activeDefines(uri)));
-      } catch {
-        // Ignore transient read errors
+        const limit = workspace.maxFileSize(uri);
+        let src: string | undefined;
+        if (uri.scheme === 'file') {
+          const buf = await readFileBounded(uri.fsPath, limit);
+          if (buf) src = decodeSource(buf);
+        } else {
+          const bytes = await vscode.workspace.fs.readFile(uri);
+          if (bytes.byteLength <= limit) src = decodeSource(bytes);
+        }
+        if (disposed || ticket !== wsSweepTicket) continue;
+        if (src === undefined) {
+          diags.delete(uri);
+          continue;
+        }
+        // Skip if opened while reading from disk so stale disk bytes never overwrite live editor changes
+        if (vscode.workspace.textDocuments.some((d) => !d.isClosed && d.uri.toString() === uriStr)) continue;
+        computeDiagnosticsForDoc(uri, openDoc(uriStr, src, false, workspace.activeDefines(uri)));
+      } catch (err) {
+        const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        if (code === 'ENOENT' || code === 'FileNotFound') diags.delete(uri);
       }
       if (++processed % 25 === 0) {
         await new Promise<void>((r) => setTimeout(r, 0));
@@ -339,9 +390,8 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     }, 500);
   };
 
-  const diagTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const scheduleDiag = (document: vscode.TextDocument): void => {
-    if (disposed) return;
+    if (disposed || document.isClosed || document.languageId !== 'csharp' || !isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return;
     const key = document.uri.toString();
     const prev = diagTimers.get(key);
     if (prev) clearTimeout(prev);
@@ -354,8 +404,12 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const refreshOpenDiagnostics = (skipUri?: string): void => {
     if (disposed) return;
+    const scope = vscode.workspace.getConfiguration('opencsharp').get<string>('diagnostics.scope', 'open');
+    pruneStaleDiagnostics(scope === 'workspace');
     for (const td of vscode.workspace.textDocuments) {
-      if (td.languageId === 'csharp' && td.uri.toString() !== skipUri) computeDiagnostics(td);
+      if (!td.isClosed && td.languageId === 'csharp' && isRealDocumentUri(td.uri) && !workspace.isStubUri(td.uri) && td.uri.toString() !== skipUri) {
+        computeDiagnostics(td);
+      }
     }
     scheduleWorkspaceSweep();
     updateStatusBar();
@@ -377,7 +431,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
   const resolveTextForUri = async (uriStr: string, cache?: Map<string, Text | undefined>): Promise<Text | undefined> => {
     if (cache?.has(uriStr)) return cache.get(uriStr);
-    const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+    const openTd = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uriStr);
     if (openTd) {
       const d = workspace.doc(openTd);
       cache?.set(uriStr, d);
@@ -412,7 +466,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
   };
 
   const resolveDocForUri = async (uriStr: string): Promise<Doc | undefined> => {
-    const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+    const openTd = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uriStr);
     if (openTd) return workspace.doc(openTd);
     const text = await resolveTextForUri(uriStr);
     if (!text) return undefined;
@@ -464,17 +518,22 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     workspace.onDidChange(() => refreshOpenDiagnostics()),
     workspace.onDidChangeDeclarations((changedUri) => scheduleDeclRefresh(changedUri)),
     vscode.workspace.onDidOpenTextDocument((d) => {
-      if (d.languageId === 'csharp') computeDiagnostics(d);
+      if (d.languageId === 'csharp') {
+        if (isRealDocumentUri(d.uri) && !workspace.isStubUri(d.uri)) computeDiagnostics(d);
+        else diags.delete(d.uri);
+      }
     }),
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.document.languageId === 'csharp') scheduleDiag(e.document);
+      if (e.contentChanges.length > 0 && e.document.languageId === 'csharp' && isRealDocumentUri(e.document.uri) && !workspace.isStubUri(e.document.uri)) {
+        scheduleDiag(e.document);
+      }
     }),
     vscode.workspace.onDidCloseTextDocument((d) => {
       const key = d.uri.toString();
       const pending = diagTimers.get(key);
       if (pending) { clearTimeout(pending); diagTimers.delete(key); }
       const scope = vscode.workspace.getConfiguration('opencsharp', d.uri).get<string>('diagnostics.scope', 'open');
-      if (scope !== 'workspace' || d.uri.scheme !== 'file') {
+      if (scope !== 'workspace' || d.uri.scheme === 'untitled' || !isRealDocumentUri(d.uri) || !workspace.index.files.has(key)) {
         diags.delete(d.uri);
       }
     }),
@@ -892,6 +951,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 17. CodeLens (defers closed-file disk I/O to `resolveCodeLens` so only visible lenses read disk)
     vscode.languages.registerCodeLensProvider(SELECTOR, {
       provideCodeLenses(document) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         const opts = {
           references: cfg.get<boolean>('codeLens.references', true),
@@ -1024,7 +1084,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         const doc = workspace.doc(document);
         if (!doc.src) return [];
         const openByUri = new Map<string, vscode.TextDocument>();
-        for (const td of vscode.workspace.textDocuments) openByUri.set(td.uri.toString(), td);
+        for (const td of vscode.workspace.textDocuments) {
+          if (!td.isClosed && isRealDocumentUri(td.uri)) openByUri.set(td.uri.toString(), td);
+        }
         const out: vscode.DocumentLink[] = [];
         for (const l of documentLinks(doc)) {
           if (out.length >= MAX_DOC_LINKS) break;
@@ -1068,6 +1130,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 21. Code Actions
     vscode.languages.registerCodeActionsProvider(SELECTOR, {
       provideCodeActions(document, range, context) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const doc = workspace.doc(document);
         if (!doc.src) return [];
         const codes = context.diagnostics
@@ -1105,6 +1168,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 22. Rename
     vscode.languages.registerRenameProvider(SELECTOR, {
       prepareRename(document, position) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) {
+          throw new Error('Cannot rename this symbol.');
+        }
         const doc = workspace.doc(document);
         if (!doc.src) throw new Error('Cannot rename this symbol.');
         const res = workspace.service.resolve(doc, document.offsetAt(position));
@@ -1114,6 +1180,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
         return rangeOf(doc, res.span);
       },
       async provideRenameEdits(document, position, newName, token) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return undefined;
         if (!/^@?[A-Za-z_][A-Za-z0-9_]*$/.test(newName) || (!newName.startsWith('@') && KEYWORDS.has(newName))) {
           throw new Error(`'${newName}' is not a valid C# identifier.`);
         }
@@ -1141,6 +1208,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     // 23-25. Formatting (Document, Range, On-Type)
     vscode.languages.registerDocumentFormattingEditProvider(SELECTOR, {
       async provideDocumentFormattingEdits(document, options) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         if (cfg.get<string>('format.engine', 'opencsharp') === 'dotnetFormat') {
           return tools.formatDocument(document);
@@ -1159,6 +1227,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     }),
     vscode.languages.registerDocumentRangeFormattingEditProvider(SELECTOR, {
       provideDocumentRangeFormattingEdits(document, range, options) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const cfg = vscode.workspace.getConfiguration('opencsharp', document.uri);
         const doc = workspace.doc(document);
         if (!doc.src) return [];
@@ -1179,6 +1248,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     }),
     vscode.languages.registerOnTypeFormattingEditProvider(SELECTOR, {
       provideOnTypeFormattingEdits(document, position, ch, options) {
+        if (!isRealDocumentUri(document.uri) || workspace.isStubUri(document.uri)) return [];
         const doc = workspace.doc(document);
         // Keep interactive `;`/`}` keystrokes well under budget on giant generated files
         if (!doc.src || doc.src.length > 250_000) return [];
@@ -1214,7 +1284,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
 
     vscode.commands.registerCommand('opencsharp.organizeUsings', async () => {
       const ed = vscode.window.activeTextEditor;
-      if (!ed || ed.document.languageId !== 'csharp') return;
+      if (!ed || ed.document.languageId !== 'csharp' || !isRealDocumentUri(ed.document.uri) || workspace.isStubUri(ed.document.uri)) return;
       const doc = workspace.doc(ed.document);
       const edits = organizeUsings(doc, unusedUsingTargets(doc, workspace.service));
       if (edits.length === 0) return;
@@ -1356,7 +1426,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
           const enc = new TextEncoder();
           for (const uri of files) {
             if (token.isCancellationRequested) break;
-            const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+            const openTd = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uri.toString());
             let src: string;
             if (openTd) {
               src = openTd.getText();

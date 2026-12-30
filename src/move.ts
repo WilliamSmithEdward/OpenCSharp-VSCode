@@ -12,7 +12,7 @@ export function registerMove(workspace: Workspace): vscode.Disposable[] {
 
   const loadDocForMove = async (uri: vscode.Uri): Promise<Doc | undefined> => {
     const uriStr = uri.toString();
-    const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+    const openTd = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uriStr);
     if (openTd) {
       const d = workspace.doc(openTd);
       return d.src ? d : undefined;

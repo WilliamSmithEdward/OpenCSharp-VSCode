@@ -9,7 +9,7 @@ import * as vscode from 'vscode';
 import { buildDotnetTestFilter, discoverTests, parseTrx } from './core/testrunner';
 import { splitCommandArgs } from './core/tools';
 import { activeFolder, dotnetEnvFor, ensureDotnetSdk, killProcessTree } from './launchpad';
-import { rangeOf, readFileBounded, type Workspace } from './workspace';
+import { isRealDocumentUri, rangeOf, readFileBounded, type Workspace } from './workspace';
 
 const MAX_TRX_BYTES = 32 * 1024 * 1024;
 
@@ -59,7 +59,9 @@ export function registerTesting(workspace: Workspace): TestingController {
     const byClass = new Map<string, vscode.TestItem>();
 
     const openByUri = new Map<string, vscode.TextDocument>();
-    for (const d of vscode.workspace.textDocuments) openByUri.set(d.uri.toString(), d);
+    for (const d of vscode.workspace.textDocuments) {
+      if (!d.isClosed && isRealDocumentUri(d.uri)) openByUri.set(d.uri.toString(), d);
+    }
 
     for (const { uriStr, tests } of discovered) {
       const uri = vscode.Uri.parse(uriStr);
@@ -288,7 +290,7 @@ export function registerTesting(workspace: Workspace): TestingController {
       workspace.onDidChange(() => refresh()),
       workspace.onDidChangeDeclarations(scheduleRefresh),
       vscode.workspace.onDidOpenTextDocument((doc) => {
-        if (doc.languageId === 'csharp') {
+        if (!doc.isClosed && doc.languageId === 'csharp' && isRealDocumentUri(doc.uri) && !workspace.isStubUri(doc.uri)) {
           const info = workspace.index.files.get(doc.uri.toString());
           if (info && discoverTests(info).length > 0) refresh(true);
         }

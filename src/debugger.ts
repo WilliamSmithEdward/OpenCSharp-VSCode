@@ -17,7 +17,7 @@ import {
   activeFolder, dotnetEnvFor, dotnetExecutable, ensureDotnetSdk, killProcessTree, prepareLooseFileRun, resolveRunnableProject, saveDirtyCSharpFiles,
 } from './launchpad';
 import { SELECTOR } from './providers';
-import { rangeOf, type Workspace } from './workspace';
+import { isRealDocumentUri, rangeOf, type Workspace } from './workspace';
 
 interface LaunchConfig {
   request?: 'launch' | 'attach';
@@ -353,8 +353,10 @@ export function registerDebugger(workspace?: Workspace): vscode.Disposable[] {
 
       // Loose C# file launch (from Entry-Point Debug CodeLens or folder with no `.csproj`)
       const targetDoc = cfg.file
-        ? vscode.workspace.textDocuments.find((d) => d.uri.toString() === cfg.file)
-        : (workspace && workspace.index.projects.size === 0 && vscode.window.activeTextEditor?.document.languageId === 'csharp'
+        ? vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === cfg.file)
+        : (workspace && workspace.index.projects.size === 0
+            && vscode.window.activeTextEditor?.document.languageId === 'csharp'
+            && isRealDocumentUri(vscode.window.activeTextEditor.document.uri)
           ? vscode.window.activeTextEditor.document
           : undefined);
       if (targetDoc) {

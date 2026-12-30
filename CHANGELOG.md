@@ -2,6 +2,15 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
+## 1.0.3
+
+Fixes duplicate and stale diagnostics during Copilot Edits, Git diffs, rollbacks, multi-file external edits, and folder or workspace changes.
+
+### Fixed
+- **Copilot Edits & Virtual Diff Snapshots**: Restricted workspace indexing, diagnostics, TODO and CPU profiler decorations, CodeLenses (including `.csproj`), Code Actions, Rename, Formatting, Paste-with-Usings, and loose-file Run/Debug to real editable document schemes (`file`, `untitled`, `vscode-remote`, and active workspace folder schemes). Virtual diff/snapshot/chat models (`chat-editing-snapshot-text-model:`, `vscode-chat-code-block:`, `git:`), opened bundled stubs, and excluded `bin/`/`obj/` files now cache on demand in a `WeakMap` without mutating the symbol index, ensuring live edits evaluate cleanly and rollbacks restore findings without duplicates or stale pre-edit diagnostics.
+- **Stale Index, Diagnostics & Project Pruning**: Guarded `parseOpen` and `flush` against pinning closed `TextDocument`s or re-parsing unchanged versions; skipped `contentChanges.length === 0` save-flag events; invalidated open-document `#if` parses when `.csproj` `<TargetFramework>` or `<DefineConstants>` change; pruned stale files, projects, `.props`, and diagnostics across file/folder renames, deletes, multi-root workspace folder changes, excludes, closes, and `diagnostics.scope` switches; preserved `vscode-remote://` index entries on tab close and forgot them on `FileNotFound`; and updated TODO highlights across all visible split/diff panes.
+- **External `dotnet build` Diagnostics**: Fixed `OpenCSharp Build` (`build.run: "onSave"`) to deduplicate saves per file URI instead of per folder, trigger debounced rebuilds on external `.cs`, `.csproj`, and `Directory.{Build,Packages}.props` changes, and clear deleted/renamed files, folders, and removed workspace roots.
+
 ## 1.0.2
 
 OIDC Trusted Publishing release for both the VS Code Marketplace and the Open VSX Registry.

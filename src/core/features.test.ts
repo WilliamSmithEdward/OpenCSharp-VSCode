@@ -20,7 +20,7 @@ import { parseSpeedscope } from './profile';
 import { documentLinks, foldingRanges, selectionRanges } from './ranges';
 import { extractRazorCodeMembers, parseRazor } from './razor';
 import { parseDotnetListSdks, parseGlobalJson, standardDotnetCandidates, updateGlobalJson } from './sdk';
-import { entryPointSpan, openDoc, Service } from './service';
+import { entryPointSpan, isRealDocumentScheme, openDoc, Service } from './service';
 import { buildDotnetTestFilter, discoverTests, parseCobertura, parseTrx } from './testrunner';
 import { parseMsBuildOutput, splitCommandArgs } from './tools';
 import { versionErrors } from './versions';
@@ -2811,5 +2811,29 @@ public class Outer
     expect(buildDotnetTestFilter(['Ns.A.T1', 'Ns.A.T2'])).toBe('FullyQualifiedName~Ns.A.T1|FullyQualifiedName~Ns.A.T2');
     const hugeFilter = buildDotnetTestFilter(Array.from({ length: 1000 }, (_, i) => `Very.Long.Namespace.TestSuiteClass.TestMethodNumber_${i}`));
     expect(hugeFilter).toBe('');
+  });
+
+  it('distinguishes real editable workspace schemes from virtual diff/snapshot/chat schemes', () => {
+    expect(isRealDocumentScheme('file')).toBe(true);
+    expect(isRealDocumentScheme('untitled')).toBe(true);
+    expect(isRealDocumentScheme('vscode-remote')).toBe(true);
+    expect(isRealDocumentScheme('vscode-vfs', ['vscode-vfs'])).toBe(true);
+    expect(isRealDocumentScheme('vscode-vfs')).toBe(false);
+
+    for (const virtualScheme of [
+      'chat-editing-snapshot-text-model',
+      'chat-editing-text-model',
+      'vscode-chat-code-block',
+      'git',
+      'gitfs',
+      'diff',
+      'merge-editor',
+      'output',
+      'walkthrough',
+      'vscode-userdata',
+      'inmemory',
+    ]) {
+      expect(isRealDocumentScheme(virtualScheme), `expected ${virtualScheme} to be excluded`).toBe(false);
+    }
   });
 });

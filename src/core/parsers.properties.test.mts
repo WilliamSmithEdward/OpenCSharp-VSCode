@@ -2,17 +2,17 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { parseBuildProps, parseCsProj, parseSolution } from './csproj';
-import { formatCSharp } from './format';
-import { lex } from './lexer';
-import { parseNugetXml } from './nuget';
-import { parse } from './parser';
-import { parseSpeedscope } from './profile';
-import { extractRazorCodeMembers, parseRazor } from './razor';
-import { parseDotnetListSdks, parseGlobalJson } from './sdk';
-import { parseCobertura, parseTrx } from './testrunner';
-import { parseMsBuildOutput, splitCommandArgs } from './tools';
-import { parseXmlDoc } from './xmldoc';
+import { parseBuildProps, parseCsProj, parseSolution } from './csproj.js';
+import { formatCSharp } from './format.js';
+import { lex } from './lexer.js';
+import { parseNugetXml } from './nuget.js';
+import { parse } from './parser.js';
+import { parseSpeedscope } from './profile.js';
+import { extractRazorCodeMembers, parseRazor } from './razor.js';
+import { parseDotnetListSdks, parseGlobalJson } from './sdk.js';
+import { parseCobertura, parseTrx } from './testrunner.js';
+import { parseMsBuildOutput, splitCommandArgs } from './tools.js';
+import { parseXmlDoc } from './xmldoc.js';
 
 const RUNS = Number(process.env.OPENCSHARP_PROPERTY_RUNS) || 200;
 
@@ -101,7 +101,7 @@ describe('property-based parser & formatter invariants', () => {
   }, 300_000);
 
   it('has zero unresolved %key% placeholders in package.json against package.nls.json', () => {
-    const root = join(__dirname, '..', '..');
+    const root = join(import.meta.dirname, '..', '..');
     const pkgText = readFileSync(join(root, 'package.json'), 'utf8');
     const nls = JSON.parse(readFileSync(join(root, 'package.nls.json'), 'utf8')) as Record<string, string>;
     const missing: string[] = [];

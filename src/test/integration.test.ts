@@ -265,8 +265,9 @@ suite('OpenCSharp VS Code integration', () => {
     assert.ok(overviewData.index.workspaceSymbols >= 2);
 
     const inspect = await rpc({ id: 4, method: 'tools/call', params: { name: 'csharp_inspect_symbol', arguments: { symbol: 'GreeterService' } } });
-    const inspectData = (inspect.json?.result as { structuredContent: { found: boolean; members: { name: string }[] } }).structuredContent;
+    const inspectData = (inspect.json?.result as { structuredContent: { found: boolean; hover?: string; members: { name: string }[] } }).structuredContent;
     assert.strictEqual(inspectData.found, true);
+    assert.ok(inspectData.hover && inspectData.hover.includes('GreeterService'), 'Symbol-name inspection should include synthesized hover');
     assert.ok(inspectData.members.some((m) => m.name === 'FormatGreeting'));
 
     const refs = await rpc({ id: 5, method: 'tools/call', params: { name: 'csharp_find_references', arguments: { symbol: 'User.Greet' } } });
@@ -277,9 +278,36 @@ suite('OpenCSharp VS Code integration', () => {
     const tests = await rpc({ id: 6, method: 'tools/call', params: { name: 'csharp_list_tests', arguments: {} } });
     assert.ok((tests.json?.result as { structuredContent: { totalCount: number } }).structuredContent.totalCount >= 2);
 
-    // Path traversal outside workspace must be rejected
+    // Path traversal outside workspace and invalid test filter operators must be rejected
     const escape = await rpc({ id: 7, method: 'tools/call', params: { name: 'csharp_document_outline', arguments: { file: '../../../outside-secret.cs' } } });
     assert.strictEqual((escape.json?.result as { isError?: boolean }).isError, true);
+
+    const badFilter = await rpc({ id: 71, method: 'tools/call', params: { name: 'csharp_run_tests', arguments: { filter: 'Foo|DisplayName~Bar' } } });
+    assert.strictEqual((badFilter.json?.result as { isError?: boolean }).isError, true);
+
+    // Dry-run semantic rename preview works cleanly without mutating files
+    const greeterFiles = await vscode.workspace.findFiles('**/GreeterService.cs');
+    const greeterDoc = await vscode.workspace.openTextDocument(greeterFiles[0]);
+    const fmtIdx = greeterDoc.getText().indexOf('FormatGreeting');
+    const fmtPos = greeterDoc.positionAt(fmtIdx);
+    const renamePreview = await rpc({
+      id: 72,
+      method: 'tools/call',
+      params: {
+        name: 'csharp_rename_symbol',
+        arguments: {
+          file: 'Services/GreeterService.cs',
+          line: fmtPos.line + 1,
+          column: fmtPos.character + 1,
+          newName: 'FormatWelcome',
+          dryRun: true,
+        },
+      },
+    });
+    const renameData = (renamePreview.json?.result as { structuredContent: { applied: boolean; dryRun: boolean; editCount: number } }).structuredContent;
+    assert.strictEqual(renameData.applied, false);
+    assert.strictEqual(renameData.dryRun, true);
+    assert.ok(renameData.editCount >= 1);
 
     // Live unsaved editor diagnostics via MCP
     const dirtyDoc = await vscode.workspace.openTextDocument({

@@ -12,7 +12,7 @@
  */
 import { execFile, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -23,10 +23,12 @@ import { checkDoc } from './core/checks';
 import { compileErrors } from './core/compile';
 import { isRunnableProject, isTestProject } from './core/csproj';
 import { formatCSharp } from './core/format';
+import { compileGlob, matchesAny, type GlobMatcher } from './core/glob';
 import { KEYWORDS } from './core/lexer';
 import {
   DEFAULT_MCP_VERSION, handleMcpPayload, isPathInsideRoots, MAX_MCP_BODY_BYTES,
-  negotiateProtocolVersion, validateLoopbackHttpRequest, type McpResourceHandlers, type McpToolHandlers,
+  negotiateProtocolVersion, sanitizeDotnetTestFilter, validateLoopbackHttpRequest,
+  type McpResourceHandlers, type McpToolHandlers,
 } from './core/mcp';
 import { entryPointSpan, openDoc, type Doc } from './core/service';
 import type { Sym } from './core/symbols';
@@ -45,6 +47,8 @@ const MAX_TRX_BYTES = 32 * 1024 * 1024;
 const MAX_DIAG_OUTPUT = 500;
 const MAX_SYMBOL_MEMBERS = 200;
 const MAX_HIERARCHY_ITEMS = 200;
+const MAX_INFLIGHT_HTTP = 16;
+const MAX_CONCURRENT_DOTNET = 1;
 
 interface McpHttpDefinitionLike {
   readonly label: string;
@@ -101,7 +105,8 @@ function workspaceRootPaths(): string[] {
 
 function displayPath(uri: vscode.Uri): string {
   if (uri.scheme === 'file') {
-    return vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
+    const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+    return vscode.workspace.asRelativePath(uri, multiRoot).replace(/\\/g, '/');
   }
   return uri.toString();
 }
@@ -142,47 +147,101 @@ export function registerMcp(
   let boundPort = 0;
   let authToken = '';
   let startPromise: Promise<McpEndpointInfo | undefined> | undefined;
+  let inflightHttp = 0;
+  let activeDotnetOps = 0;
   const activeChildren = new Set<ChildProcess>();
+  const diagExcludeCache = new Map<string, GlobMatcher[]>();
   const changedEmitter = new vscode.EventEmitter<void>();
 
   const isEnabled = (): boolean => (
     vscode.workspace.getConfiguration('opencsharp').get<boolean>('mcp.enable', true)
   );
 
-  /** Resolves a user/agent-supplied path strictly inside open workspace folders or open real editors. */
+  const getDiagExcludes = (cfg: vscode.WorkspaceConfiguration): GlobMatcher[] => {
+    const globs = cfg.get<string[]>('diagnostics.exclude', ['**/bin/**', '**/obj/**', '**/*.Designer.cs', '**/*.g.cs', '**/*.g.i.cs']);
+    const key = globs.join('\0');
+    let list = diagExcludeCache.get(key);
+    if (!list) {
+      list = globs.map(compileGlob);
+      diagExcludeCache.set(key, list);
+    }
+    return list;
+  };
+
+  /** Resolves a user/agent-supplied path strictly inside open workspace folders or open workspace C# editors. */
   const resolveWorkspaceFileUri = (rawPath: string, allowStub = false): vscode.Uri => {
     const trimmed = rawPath.trim();
     if (!trimmed) throw new Error('File path must not be empty.');
 
-    // Direct match against currently open real C# documents (supports untitled: and vscode-remote:)
+    const roots = workspaceRootPaths();
+    const normInput = trimmed.replace(/\\/g, '/');
+    const normInputLower = normInput.toLowerCase();
+
+    // Direct match against currently open real C# documents confined to workspace roots (or untitled/remote)
     for (const td of vscode.workspace.textDocuments) {
-      if (td.isClosed || !isRealDocumentUri(td.uri)) continue;
+      if (td.isClosed || td.languageId !== 'csharp' || !isRealDocumentUri(td.uri)) continue;
       if (!allowStub && workspace.isStubUri(td.uri)) continue;
+      if (td.uri.scheme === 'file' && !isPathInsideRoots(realOrNormalized(td.uri.fsPath), roots)) continue;
       if (
         td.uri.toString() === trimmed
-        || (td.uri.scheme === 'file' && displayPath(td.uri).toLowerCase() === trimmed.replace(/\\/g, '/').toLowerCase())
+        || (td.uri.scheme === 'file' && (
+          displayPath(td.uri).toLowerCase() === normInputLower
+          || vscode.workspace.asRelativePath(td.uri, false).replace(/\\/g, '/').toLowerCase() === normInputLower
+        ))
       ) {
         return td.uri;
       }
     }
 
-    let candidatePath: string;
+    let candidatePath: string | undefined;
     if (trimmed.startsWith('file://')) {
       candidatePath = vscode.Uri.parse(trimmed).fsPath;
     } else if (isAbsolute(trimmed)) {
       candidatePath = trimmed;
     } else {
-      const folder = activeFolder() ?? vscode.workspace.workspaceFolders?.[0];
-      if (!folder || folder.uri.scheme !== 'file') {
+      const localFolders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
+      if (localFolders.length === 0) {
         throw new Error(`No local workspace folder is open to resolve '${trimmed}'.`);
       }
-      candidatePath = resolve(folder.uri.fsPath, trimmed);
+      // Support multi-root `<folderName>/relative/path` prefixes first
+      if (localFolders.length > 1) {
+        const slash = normInput.indexOf('/');
+        if (slash > 0) {
+          const prefix = normInput.slice(0, slash).toLowerCase();
+          const rest = normInput.slice(slash + 1);
+          const matchedFolder = localFolders.find((f) => f.name.toLowerCase() === prefix);
+          if (matchedFolder) {
+            candidatePath = resolve(matchedFolder.uri.fsPath, rest);
+          }
+        }
+      }
+      // Next try active folder, then other roots where the target exists
+      if (!candidatePath) {
+        const active = activeFolder();
+        const ordered = active && active.uri.scheme === 'file'
+          ? [active, ...localFolders.filter((f) => f.uri.toString() !== active.uri.toString())]
+          : localFolders;
+        for (const f of ordered) {
+          const trial = resolve(f.uri.fsPath, trimmed);
+          if (isPathInsideRoots(trial, roots) && existsSync(trial)) {
+            candidatePath = trial;
+            break;
+          }
+        }
+        if (!candidatePath) {
+          candidatePath = resolve(ordered[0].uri.fsPath, trimmed);
+        }
+      }
     }
 
-    const roots = workspaceRootPaths();
-    const resolvedReal = realOrNormalized(candidatePath);
-    if (!isPathInsideRoots(resolvedReal, roots)) {
+    // Two-stage confinement: check lexical path BEFORE touching filesystem, then re-verify after realpath
+    const lexical = resolve(candidatePath);
+    if (!isPathInsideRoots(lexical, roots)) {
       throw new Error(`Path '${trimmed}' is outside the open workspace folders.`);
+    }
+    const resolvedReal = realOrNormalized(lexical);
+    if (!isPathInsideRoots(resolvedReal, roots)) {
+      throw new Error(`Path '${trimmed}' resolves outside the open workspace folders.`);
     }
     const uri = vscode.Uri.file(resolvedReal);
     if (!allowStub && workspace.isStubUri(uri)) {
@@ -253,6 +312,7 @@ export function registerMcp(
 
   const resolveSymbolTarget = async (args: Record<string, unknown>): Promise<{
     sym?: Sym;
+    overloads?: readonly Sym[];
     localName?: string;
     doc?: Doc;
     offset?: number;
@@ -272,7 +332,10 @@ export function registerMcp(
       const off = offsetOf(doc, new vscode.Position(args.line - 1, args.column - 1));
       const res = workspace.service.resolve(doc, off);
       if (!res) return { doc, offset: off };
-      return { sym: res.sym, localName: res.local?.name, doc, offset: off };
+      const overloads = res.sym && (res.sym.kind === 'method' || res.sym.kind === 'constructor')
+        ? workspace.index.byFqnAll(res.sym.fqn).filter((s) => s.kind === res.sym!.kind)
+        : undefined;
+      return { sym: res.sym, overloads, localName: res.local?.name, doc, offset: off };
     }
 
     if (!symbolArg) {
@@ -290,8 +353,14 @@ export function registerMcp(
       return pool.find((s) => s.kind !== 'constructor') ?? pool[0];
     };
 
-    const exact = pickBest(workspace.index.byFqnAll(symbolArg), true);
-    if (exact) return { sym: exact };
+    const exactAll = workspace.index.byFqnAll(symbolArg);
+    const exact = pickBest(exactAll, true);
+    if (exact) {
+      const overloads = exact.kind === 'method' || exact.kind === 'constructor'
+        ? exactAll.filter((s) => s.kind === exact.kind)
+        : undefined;
+      return { sym: exact, overloads };
+    }
 
     if (symbolArg.includes('.')) {
       const dot = symbolArg.lastIndexOf('.');
@@ -299,13 +368,26 @@ export function registerMcp(
       const memberName = symbolArg.slice(dot + 1);
       const owner = pickBest(workspace.index.byFqnAll(ownerName), true) ?? pickBest(workspace.index.byShortAll(ownerName), true);
       if (owner) {
-        const member = pickBest(workspace.index.membersNamed(owner, memberName, true));
-        if (member) return { sym: member };
+        const memberAll = workspace.index.membersNamed(owner, memberName, true);
+        const member = pickBest(memberAll);
+        if (member) {
+          const overloads = member.kind === 'method' || member.kind === 'constructor'
+            ? memberAll.filter((s) => s.kind === member.kind)
+            : undefined;
+          return { sym: member, overloads };
+        }
       }
     }
 
-    const byShort = pickBest(workspace.index.byShortAll(symbolArg), true);
-    return byShort ? { sym: byShort } : {};
+    const byShortAll = workspace.index.byShortAll(symbolArg);
+    const byShort = pickBest(byShortAll, true);
+    if (byShort) {
+      const overloads = byShort.kind === 'method' || byShort.kind === 'constructor'
+        ? byShortAll.filter((s) => s.fqn === byShort.fqn && s.kind === byShort.kind)
+        : undefined;
+      return { sym: byShort, overloads };
+    }
+    return {};
   };
 
   const evaluateDocDiagnostics = (uri: vscode.Uri, doc: Doc): {
@@ -374,11 +456,24 @@ export function registerMcp(
     cmd: string,
     args: string[],
     cwd: string,
+    signal?: AbortSignal,
     timeoutMs = 120_000,
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+    if (activeDotnetOps >= MAX_CONCURRENT_DOTNET) {
+      return Promise.reject(new Error('Another dotnet build or test operation is already in progress. Wait for it to complete and retry.'));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Operation cancelled by client disconnect.'));
+    }
+    activeDotnetOps++;
     const extraEnv = dotnetEnvFor(cmd);
     return new Promise((res) => {
-      const child = execFile(
+      let child: ChildProcess | undefined;
+      const onAbort = (): void => {
+        if (child) killProcessTree(child);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child = execFile(
         cmd,
         args,
         {
@@ -388,7 +483,9 @@ export function registerMcp(
           env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
         },
         (err, stdout, stderr) => {
-          activeChildren.delete(child);
+          signal?.removeEventListener('abort', onAbort);
+          if (child) activeChildren.delete(child);
+          activeDotnetOps = Math.max(0, activeDotnetOps - 1);
           const code = err && typeof (err as { code?: unknown }).code === 'number'
             ? (err as { code: number }).code
             : (err ? 1 : 0);
@@ -399,23 +496,86 @@ export function registerMcp(
     });
   };
 
-  const resolveProjectDirOrFile = (projectArg: unknown): { cwd: string; projectFile?: string } => {
+  const hasSolutionInDir = (dir: string): boolean => {
+    try {
+      return readdirSync(dir).some((f) => /\.(?:sln|slnx)$/i.test(f));
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Resolves a build or test target strictly against indexed workspace `.csproj` files,
+   * known solution files, or open workspace folders so unvalidated HTTP strings never
+   * reach `dotnet` arguments directly.
+   */
+  const resolveProjectDirOrFile = (
+    projectArg: unknown,
+    kind: 'build' | 'test',
+  ): { cwd: string; projectFile?: string } => {
+    const knownProjects = [...workspace.index.projects.values()].map((p) => {
+      const fsPath = realOrNormalized(vscode.Uri.parse(p.uri).fsPath);
+      return { proj: p, fsPath, dir: realOrNormalized(dirname(fsPath)) };
+    });
+    const normCmp = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+
     if (typeof projectArg === 'string' && projectArg.trim()) {
-      const uri = resolveWorkspaceFileUri(projectArg);
-      if (existsSync(uri.fsPath) && statSync(uri.fsPath).isDirectory()) {
-        return { cwd: uri.fsPath };
+      const raw = projectArg.trim();
+      // Allow direct match by project name (e.g., "SampleApp.Tests")
+      const byName = knownProjects.find((p) => p.proj.name.toLowerCase() === raw.toLowerCase());
+      if (byName) return { cwd: byName.dir, projectFile: byName.fsPath };
+
+      const uri = resolveWorkspaceFileUri(raw);
+      const targetNorm = normCmp(realOrNormalized(uri.fsPath));
+      const exactProj = knownProjects.find((p) => normCmp(p.fsPath) === targetNorm);
+      if (exactProj) return { cwd: exactProj.dir, projectFile: exactProj.fsPath };
+      const exactDir = knownProjects.find((p) => normCmp(p.dir) === targetNorm);
+      if (exactDir) return { cwd: exactDir.dir, projectFile: exactDir.fsPath };
+
+      const folderMatch = (vscode.workspace.workspaceFolders ?? [])
+        .filter((f) => f.uri.scheme === 'file')
+        .find((f) => normCmp(realOrNormalized(f.uri.fsPath)) === targetNorm);
+      if (folderMatch) return { cwd: realOrNormalized(folderMatch.uri.fsPath) };
+
+      if (/\.(?:sln|slnx)$/i.test(uri.fsPath) && existsSync(uri.fsPath)) {
+        const slnReal = realOrNormalized(uri.fsPath);
+        return { cwd: dirname(slnReal), projectFile: slnReal };
       }
-      return { cwd: dirname(uri.fsPath), projectFile: uri.fsPath };
+      if (existsSync(uri.fsPath) && statSync(uri.fsPath).isDirectory()) {
+        const dirReal = realOrNormalized(uri.fsPath);
+        if (hasSolutionInDir(dirReal)) return { cwd: dirReal };
+      }
+      throw new Error(`Project or solution '${raw}' was not found in the indexed workspace.`);
     }
-    const startup = workspace.startupProject();
-    if (startup) {
-      return { cwd: startup.dir, projectFile: vscode.Uri.parse(startup.proj.uri).fsPath };
-    }
+
     const folder = activeFolder() ?? vscode.workspace.workspaceFolders?.[0];
-    if (!folder || folder.uri.scheme !== 'file') {
+    const folderDir = folder && folder.uri.scheme === 'file' ? realOrNormalized(folder.uri.fsPath) : undefined;
+
+    if (kind === 'test') {
+      const testProjs = knownProjects.filter((p) => isTestProject(p.proj));
+      if (testProjs.length === 1) {
+        return { cwd: testProjs[0].dir, projectFile: testProjs[0].fsPath };
+      }
+      if (folderDir && hasSolutionInDir(folderDir)) {
+        return { cwd: folderDir };
+      }
+      if (testProjs.length > 0) {
+        return { cwd: testProjs[0].dir, projectFile: testProjs[0].fsPath };
+      }
+    } else {
+      if (folderDir && knownProjects.length > 1 && hasSolutionInDir(folderDir)) {
+        return { cwd: folderDir };
+      }
+      const startup = workspace.startupProject();
+      if (startup) {
+        return { cwd: startup.dir, projectFile: vscode.Uri.parse(startup.proj.uri).fsPath };
+      }
+    }
+
+    if (!folderDir) {
       throw new Error('No local workspace folder is open.');
     }
-    return { cwd: folder.uri.fsPath };
+    return { cwd: folderDir };
   };
 
   const buildWorkspaceOverview = async (): Promise<Record<string, unknown>> => {
@@ -533,6 +693,9 @@ export function registerMcp(
         if (td.isClosed || td.languageId !== 'csharp' || !isRealDocumentUri(td.uri) || workspace.isStubUri(td.uri) || workspace.excluded(td.uri)) {
           continue;
         }
+        const cfg = vscode.workspace.getConfiguration('opencsharp', td.uri);
+        if (!cfg.get<boolean>('diagnostics.enable', true)) continue;
+        if (matchesAny(td.uri.fsPath || td.uri.path, getDiagExcludes(cfg))) continue;
         evaluatedUris.add(td.uri.toString());
         for (const d of evaluateDocDiagnostics(td.uri, workspace.doc(td))) pushUnique(d);
         pushBuildDiagsForUri(td.uri);
@@ -672,7 +835,8 @@ export function registerMcp(
 
       const sym = target.sym;
       const isStub = workspace.index.files.get(sym.uri)?.isStub === true;
-      const declText = isStub ? undefined : await resolveTextForUri(sym.uri);
+      const textCache = new Map<string, Text | undefined>();
+      const declText = isStub ? undefined : await resolveTextForUri(sym.uri, textCache);
       const isType = ['class', 'record', 'struct', 'interface', 'enum'].includes(sym.kind);
       const members = isType
         ? workspace.index.membersOf(sym, includeInherited).slice(0, MAX_SYMBOL_MEMBERS).map((m) => ({
@@ -691,16 +855,39 @@ export function registerMcp(
         ? [...new Set(workspace.index.byFqnAll(sym.fqn).flatMap((p) => p.bases ?? []))]
         : undefined;
 
+      const overloads = target.overloads && target.overloads.length > 1
+        ? await Promise.all(target.overloads.slice(0, 32).map(async (ov) => {
+          const ovStub = workspace.index.files.get(ov.uri)?.isStub === true;
+          const ovText = ovStub ? undefined : await resolveTextForUri(ov.uri, textCache);
+          return summarizeSym(ov, ovText);
+        }))
+        : undefined;
+
+      const effectiveHover = hover ?? (() => {
+        const mods = sym.modifiers.length > 0 ? `${sym.modifiers.join(' ')} ` : '';
+        const params = sym.params ? `(${sym.params.map((p) => (p.type ? `${p.type} ${p.name}` : p.name)).join(', ')})` : '';
+        const sig = sym.kind === 'method'
+          ? `${mods}${sym.type ?? 'void'} ${sym.fqn}${params}`
+          : sym.kind === 'constructor'
+            ? `${mods}${sym.fqn}${params}`
+            : sym.type
+              ? `${mods}${sym.type} ${sym.fqn}`
+              : `${mods}${sym.kind} ${sym.fqn}`;
+        const docText = sym.doc?.summary ?? sym.doc?.value;
+        return docText ? `\`\`\`csharp\n${sig}\n\`\`\`\n\n${docText}` : `\`\`\`csharp\n${sig}\n\`\`\``;
+      })();
+
       return {
         found: true,
         symbol: summarizeSym(sym, declText),
-        ...(hover ? { hover } : {}),
+        hover: effectiveHover,
         ...(bases && bases.length > 0 ? { bases } : {}),
         ...(members ? { members } : {}),
+        ...(overloads ? { overloads } : {}),
       };
     },
 
-    csharp_find_references: async (args) => {
+    csharp_find_references: async (args, signal) => {
       const target = await resolveSymbolTarget(args);
       const includeDeclaration = args.includeDeclaration !== false;
       const limit = typeof args.limit === 'number' ? Math.min(500, Math.max(1, args.limit)) : 100;
@@ -738,6 +925,9 @@ export function registerMcp(
       const refs: Record<string, unknown>[] = [];
       let truncated = false;
       const cts = new vscode.CancellationTokenSource();
+      const onAbort = (): void => cts.cancel();
+      if (signal?.aborted) cts.cancel();
+      else signal?.addEventListener('abort', onAbort, { once: true });
       try {
         await workspace.visitCandidateDocs(sym.name, (d) => {
           const uri = vscode.Uri.parse(d.uri);
@@ -758,6 +948,7 @@ export function registerMcp(
           }
         }, cts.token);
       } finally {
+        signal?.removeEventListener('abort', onAbort);
         cts.dispose();
       }
 
@@ -861,6 +1052,9 @@ export function registerMcp(
       }
 
       const uri = resolveWorkspaceFileUri(String(args.file ?? ''));
+      if (workspace.excluded(uri)) {
+        throw new Error(`Cannot rename symbols inside excluded file '${displayPath(uri)}'.`);
+      }
       const { doc } = await loadLiveDoc(uri);
       if (!doc.src) throw new Error(`File '${displayPath(uri)}' is empty or unreadable.`);
       const off = offsetOf(doc, new vscode.Position(Number(args.line) - 1, Number(args.column) - 1));
@@ -921,6 +1115,9 @@ export function registerMcp(
       await workspace.ready;
       workspace.flush();
       const uri = resolveWorkspaceFileUri(String(args.file ?? ''));
+      if (workspace.excluded(uri)) {
+        throw new Error(`Cannot modify excluded file '${displayPath(uri)}'.`);
+      }
       const doOrganize = args.organizeUsings !== false;
       const doFormat = args.format !== false;
       const { doc } = await loadLiveDoc(uri);
@@ -972,13 +1169,13 @@ export function registerMcp(
 
     csharp_list_tests: (args) => buildTestList(args),
 
-    csharp_build_project: async (args) => {
+    csharp_build_project: async (args, signal) => {
       if (!vscode.workspace.isTrusted) {
         throw new Error('Running dotnet build is disabled in untrusted workspaces.');
       }
       await workspace.ready;
       await saveDirtyCSharpFiles();
-      const { cwd, projectFile } = resolveProjectDirOrFile(args.project);
+      const { cwd, projectFile } = resolveProjectDirOrFile(args.project, 'build');
       const exe = dotnetExecutable(vscode.Uri.file(cwd));
       const ver = await detectDotnetVersion(exe, cwd);
       if (!ver) {
@@ -990,7 +1187,7 @@ export function registerMcp(
       if (args.restore !== true) cmdArgs.push('--no-restore');
       cmdArgs.push('-v', 'q');
 
-      const { exitCode, stdout, stderr } = await runDotnetProcess(exe, cmdArgs, cwd);
+      const { exitCode, stdout, stderr } = await runDotnetProcess(exe, cmdArgs, cwd, signal);
       const parsed = parseMsBuildOutput(`${stdout}\n${stderr}`).slice(0, MAX_DIAG_OUTPUT);
       const diagnostics = parsed.map((d) => {
         const baseDir = d.project && isAbsolute(d.project) ? dirname(d.project) : cwd;
@@ -1014,17 +1211,25 @@ export function registerMcp(
       };
     },
 
-    csharp_run_tests: async (args) => {
+    csharp_run_tests: async (args, signal) => {
       if (!vscode.workspace.isTrusted) {
         throw new Error('Running dotnet test is disabled in untrusted workspaces.');
       }
       await workspace.ready;
       await saveDirtyCSharpFiles();
-      const { cwd, projectFile } = resolveProjectDirOrFile(args.project);
+      const { cwd, projectFile } = resolveProjectDirOrFile(args.project, 'test');
       const exe = dotnetExecutable(vscode.Uri.file(cwd));
       const ver = await detectDotnetVersion(exe, cwd);
       if (!ver) {
         throw new Error(`Could not find a working .NET SDK executable ('${exe}'). Configure opencsharp.dotnet.executable or install the .NET SDK.`);
+      }
+
+      let safeFilter: string | undefined;
+      if (typeof args.filter === 'string' && args.filter.trim()) {
+        safeFilter = sanitizeDotnetTestFilter(args.filter);
+        if (!safeFilter) {
+          throw new Error('Invalid test filter: use only identifier, namespace, or method name characters (no filter operators or leading flags).');
+        }
       }
 
       const trxDir = await mkdtemp(join(tmpdir(), 'opencsharp-mcp-trx-'));
@@ -1033,13 +1238,13 @@ export function registerMcp(
         const cmdArgs = ['test'];
         if (projectFile) cmdArgs.push(projectFile);
         if (args.noBuild === true) cmdArgs.push('--no-build');
-        if (typeof args.filter === 'string' && args.filter.trim()) {
-          const filterExpr = buildDotnetTestFilter([args.filter.trim()]);
+        if (safeFilter) {
+          const filterExpr = buildDotnetTestFilter([safeFilter]);
           if (filterExpr) cmdArgs.push('--filter', filterExpr);
         }
         cmdArgs.push('--logger', 'trx;LogFileName=results.trx', '--results-directory', trxDir);
 
-        const { exitCode } = await runDotnetProcess(exe, cmdArgs, cwd);
+        const { exitCode, stdout, stderr } = await runDotnetProcess(exe, cmdArgs, cwd, signal);
         let parsedResults: ReturnType<typeof parseTrx> = [];
         if (existsSync(trxPath)) {
           const buf = await readFileBounded(trxPath, MAX_TRX_BYTES);
@@ -1048,6 +1253,21 @@ export function registerMcp(
         const passed = parsedResults.filter((r) => r.outcome === 'Passed').length;
         const failed = parsedResults.filter((r) => r.outcome === 'Failed').length;
         const skipped = parsedResults.filter((r) => r.outcome !== 'Passed' && r.outcome !== 'Failed').length;
+        const combinedOutput = `${stdout}\n${stderr}`.trim();
+        const buildDiagnostics = parsedResults.length === 0 && exitCode !== 0
+          ? parseMsBuildOutput(combinedOutput).slice(0, 100).map((d) => {
+            const baseDir = d.project && isAbsolute(d.project) ? dirname(d.project) : cwd;
+            const abs = resolve(baseDir, d.file);
+            return {
+              file: displayPath(vscode.Uri.file(abs)),
+              line: d.line + 1,
+              column: d.column + 1,
+              severity: d.severity,
+              code: d.code,
+              message: d.message,
+            };
+          })
+          : undefined;
         return {
           succeeded: exitCode === 0 && failed === 0,
           exitCode,
@@ -1062,6 +1282,8 @@ export function registerMcp(
             durationMs: r.durationMs,
             ...(r.message ? { message: r.message.slice(0, 2000) } : {}),
           })),
+          ...(buildDiagnostics && buildDiagnostics.length > 0 ? { buildDiagnostics } : {}),
+          ...(parsedResults.length === 0 && exitCode !== 0 && combinedOutput ? { output: combinedOutput.slice(-2000) } : {}),
         };
       } finally {
         await rm(trxDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1079,6 +1301,7 @@ export function registerMcp(
     new Promise((resolveBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let tooLarge = false;
       let done = false;
       const finish = (res: { ok: true; payload: unknown } | { ok: false; status: number; message: string }): void => {
         if (done) return;
@@ -1086,15 +1309,19 @@ export function registerMcp(
         resolveBody(res);
       };
       req.on('data', (chunk: Buffer) => {
+        if (tooLarge) return;
         total += chunk.length;
         if (total > MAX_MCP_BODY_BYTES) {
-          req.destroy();
+          tooLarge = true;
+          chunks.length = 0;
+          req.pause();
           finish({ ok: false, status: 413, message: 'Payload Too Large' });
           return;
         }
         chunks.push(chunk);
       });
       req.on('end', () => {
+        if (tooLarge) return;
         const raw = Buffer.concat(chunks).toString('utf8');
         if (!raw.trim()) {
           finish({ ok: false, status: 400, message: 'Empty JSON body' });
@@ -1153,41 +1380,66 @@ export function registerMcp(
       return;
     }
 
-    const parsed = await readJsonBody(req);
-    if (!parsed.ok) {
-      sendJson(res, parsed.status, {
+    if (inflightHttp >= MAX_INFLIGHT_HTTP) {
+      sendJson(res, 429, {
         jsonrpc: '2.0',
         id: null,
-        error: { code: parsed.status === 400 ? -32700 : -32600, message: parsed.message },
-      }, undefined, headerVer);
+        error: { code: -32000, message: 'Too many concurrent MCP requests.' },
+      }, { 'Retry-After': '1' }, headerVer);
       return;
     }
 
-    const response = await handleMcpPayload(parsed.payload, {
-      version: extensionVersion,
-      tools: toolHandlers,
-      resources: resourceHandlers,
-    });
+    inflightHttp++;
+    const abortCtrl = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableEnded) abortCtrl.abort();
+    };
+    res.on('close', onClose);
+    try {
+      const parsed = await readJsonBody(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: parsed.status === 400 ? -32700 : -32600, message: parsed.message },
+        }, parsed.status === 413 ? { Connection: 'close' } : undefined, headerVer);
+        if (parsed.status === 413) {
+          res.once('finish', () => req.destroy());
+        }
+        return;
+      }
 
-    const negotiated = (
-      response !== null
-      && !Array.isArray(response)
-      && typeof response.result === 'object'
-      && response.result !== null
-      && typeof (response.result as { protocolVersion?: unknown }).protocolVersion === 'string'
-    )
-      ? (response.result as { protocolVersion: string }).protocolVersion
-      : headerVer;
+      const response = await handleMcpPayload(parsed.payload, {
+        version: extensionVersion,
+        tools: toolHandlers,
+        resources: resourceHandlers,
+      }, abortCtrl.signal);
 
-    if (response === null) {
-      res.writeHead(202, {
-        'Cache-Control': 'no-store',
-        'MCP-Protocol-Version': negotiated,
-      });
-      res.end();
-      return;
+      if (res.writableEnded || abortCtrl.signal.aborted) return;
+
+      const negotiated = (
+        response !== null
+        && !Array.isArray(response)
+        && typeof response.result === 'object'
+        && response.result !== null
+        && typeof (response.result as { protocolVersion?: unknown }).protocolVersion === 'string'
+      )
+        ? (response.result as { protocolVersion: string }).protocolVersion
+        : headerVer;
+
+      if (response === null) {
+        res.writeHead(202, {
+          'Cache-Control': 'no-store',
+          'MCP-Protocol-Version': negotiated,
+        });
+        res.end();
+        return;
+      }
+      sendJson(res, 200, response, undefined, negotiated);
+    } finally {
+      res.off('close', onClose);
+      inflightHttp = Math.max(0, inflightHttp - 1);
     }
-    sendJson(res, 200, response, undefined, negotiated);
   };
 
   const stopServer = (): void => {
@@ -1270,11 +1522,14 @@ export function registerMcp(
     new vscode.Disposable(() => {
       disposed = true;
       stopServer();
+      diagExcludeCache.clear();
       for (const c of activeChildren) killProcessTree(c);
       activeChildren.clear();
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (disposed || !e.affectsConfiguration('opencsharp.mcp.enable')) return;
+      if (disposed) return;
+      if (e.affectsConfiguration('opencsharp.diagnostics')) diagExcludeCache.clear();
+      if (!e.affectsConfiguration('opencsharp.mcp.enable')) return;
       if (!isEnabled()) stopServer();
       changedEmitter.fire();
     }),

@@ -100,7 +100,10 @@ export interface McpToolCallResult {
   isError?: boolean;
 }
 
-export type McpToolHandler = (args: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
+export type McpToolHandler = (
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+) => Promise<Record<string, unknown>> | Record<string, unknown>;
 export type McpToolHandlers = Record<McpToolName, McpToolHandler>;
 export type McpResourceHandlers = Record<McpResourceUri, () => Promise<Record<string, unknown>> | Record<string, unknown>>;
 
@@ -216,6 +219,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         hover: { type: 'string' },
         members: { type: 'array' },
         bases: { type: 'array' },
+        overloads: { type: 'array' },
       },
       required: ['found'],
     },
@@ -464,6 +468,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         skipped: { type: 'integer' },
         total: { type: 'integer' },
         results: { type: 'array' },
+        buildDiagnostics: { type: 'array' },
+        output: { type: 'string' },
       },
       required: ['succeeded', 'exitCode', 'cwd', 'passed', 'failed', 'skipped', 'total', 'results'],
     },
@@ -564,7 +570,11 @@ function rpcResult(id: string | number | null, result: unknown): JsonRpcResponse
   return { jsonrpc: '2.0', id, result };
 }
 
-async function handleSingleMessage(raw: unknown, ctx: McpServerContext): Promise<JsonRpcResponse | null> {
+async function handleSingleMessage(
+  raw: unknown,
+  ctx: McpServerContext,
+  signal?: AbortSignal,
+): Promise<JsonRpcResponse | null> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return rpcError(null, -32600, 'Invalid Request');
   }
@@ -621,7 +631,7 @@ async function handleSingleMessage(raw: unknown, ctx: McpServerContext): Promise
         return rpcResult(id, errResult);
       }
       try {
-        const structured = await ctx.tools[def.name](checked.args);
+        const structured = await ctx.tools[def.name](checked.args, signal);
         const text = JSON.stringify(structured, null, 2);
         const callResult: McpToolCallResult = {
           content: [{ type: 'text', text }],
@@ -675,6 +685,7 @@ async function handleSingleMessage(raw: unknown, ctx: McpServerContext): Promise
 export async function handleMcpPayload(
   payload: unknown,
   ctx: McpServerContext,
+  signal?: AbortSignal,
 ): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
   if (Array.isArray(payload)) {
     if (payload.length === 0 || payload.length > MAX_MCP_BATCH_SIZE) {
@@ -682,12 +693,13 @@ export async function handleMcpPayload(
     }
     const responses: JsonRpcResponse[] = [];
     for (const item of payload) {
-      const res = await handleSingleMessage(item, ctx);
+      if (signal?.aborted) break;
+      const res = await handleSingleMessage(item, ctx, signal);
       if (res !== null) responses.push(res);
     }
     return responses.length > 0 ? responses : null;
   }
-  return handleSingleMessage(payload, ctx);
+  return handleSingleMessage(payload, ctx, signal);
 }
 
 /** Constant-time bearer token verification for the loopback MCP HTTP endpoint. */
@@ -745,6 +757,18 @@ export function validateLoopbackHttpRequest(req: {
     return { ok: false, status: 415, error: 'Content-Type must be application/json.' };
   }
   return { ok: true, status: 200 };
+}
+
+/**
+ * Validates a `dotnet test` test-name filter string, blocking filter-expression
+ * operators (`|`, `&`, `~`, `=`, `!`, parentheses), leading flags (`-`), quotes,
+ * control characters, and oversized strings.
+ */
+export function sanitizeDotnetTestFilter(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || trimmed.startsWith('-')) return undefined;
+  if (!/^[A-Za-z0-9_.\-+<>` ]+$/.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 /**

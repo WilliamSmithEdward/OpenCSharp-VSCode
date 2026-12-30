@@ -7,6 +7,7 @@ import {
   MCP_RESOURCES,
   MCP_TOOLS,
   negotiateProtocolVersion,
+  sanitizeDotnetTestFilter,
   SUPPORTED_MCP_VERSIONS,
   validateLoopbackHttpRequest,
   validateToolArguments,
@@ -190,5 +191,16 @@ describe('MCP protocol core and security validators', () => {
     expect(isPathInsideRoots('/etc/passwd', ['/work/app'], false)).toBe(false);
     expect(isPathInsideRoots('F:\\Repo\\Src\\Foo.cs', ['f:/repo'], true)).toBe(true);
     expect(isPathInsideRoots('F:\\Repo2\\Foo.cs', ['f:/repo'], true)).toBe(false);
+
+    // Test filter sanitizer blocks operators, flags, quotes, newlines, and huge inputs
+    expect(sanitizeDotnetTestFilter('SampleApp.Tests.GreeterTests.FormatGreeting_Works')).toBe('SampleApp.Tests.GreeterTests.FormatGreeting_Works');
+    expect(sanitizeDotnetTestFilter('  GreeterTests  ')).toBe('GreeterTests');
+    expect(sanitizeDotnetTestFilter('')).toBeUndefined();
+    expect(sanitizeDotnetTestFilter('--blame')).toBeUndefined();
+    expect(sanitizeDotnetTestFilter('Foo|DisplayName~Bar')).toBeUndefined();
+    expect(sanitizeDotnetTestFilter('Foo&Bar')).toBeUndefined();
+    expect(sanitizeDotnetTestFilter('Foo~Bar')).toBeUndefined();
+    expect(sanitizeDotnetTestFilter('Foo\nBar')).toBeUndefined();
+    expect(sanitizeDotnetTestFilter('A'.repeat(300))).toBeUndefined();
   });
 });

@@ -202,6 +202,105 @@ suite('OpenCSharp VS Code integration', () => {
     }
   });
 
+  test('exposes Streamable HTTP MCP server with live C# tools and security guards', async () => {
+    assert.strictEqual(api.mcpRegistered(), true, 'McpServerDefinitionProvider should register on VS Code >= 1.101');
+    const ep = await api.mcpEndpoint();
+    assert.ok(ep, 'MCP loopback endpoint should start lazily');
+    assert.match(ep.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    assert.strictEqual(ep.token.length, 64);
+
+    // Security guards: 401 without Bearer, 403 with Origin, 405 on GET
+    const unauth = await fetch(ep.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.strictEqual(unauth.status, 401);
+
+    const crossOrigin = await fetch(ep.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ep.token}`,
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.strictEqual(crossOrigin.status, 403);
+
+    const getRes = await fetch(ep.url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${ep.token}` },
+    });
+    assert.strictEqual(getRes.status, 405);
+    assert.strictEqual(getRes.headers.get('allow'), 'POST');
+
+    const rpc = async (body: Record<string, unknown>) => {
+      const res = await fetch(ep.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${ep.token}`,
+          'MCP-Protocol-Version': '2025-11-25',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', ...body }),
+      });
+      return { status: res.status, json: res.status === 200 ? (await res.json() as Record<string, unknown>) : undefined };
+    };
+
+    const init = await rpc({ id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
+    assert.strictEqual(init.status, 200);
+    assert.strictEqual((init.json?.result as { protocolVersion: string }).protocolVersion, '2025-11-25');
+
+    const initialized = await rpc({ method: 'notifications/initialized' });
+    assert.strictEqual(initialized.status, 202);
+
+    const toolsList = await rpc({ id: 2, method: 'tools/list' });
+    assert.strictEqual((toolsList.json?.result as { tools: unknown[] }).tools.length, 12);
+
+    const overview = await rpc({ id: 3, method: 'tools/call', params: { name: 'csharp_workspace_overview', arguments: {} } });
+    const overviewData = (overview.json?.result as { structuredContent: { index: { workspaceFiles: number; workspaceSymbols: number } } }).structuredContent;
+    assert.ok(overviewData.index.workspaceFiles >= 2);
+    assert.ok(overviewData.index.workspaceSymbols >= 2);
+
+    const inspect = await rpc({ id: 4, method: 'tools/call', params: { name: 'csharp_inspect_symbol', arguments: { symbol: 'GreeterService' } } });
+    const inspectData = (inspect.json?.result as { structuredContent: { found: boolean; members: { name: string }[] } }).structuredContent;
+    assert.strictEqual(inspectData.found, true);
+    assert.ok(inspectData.members.some((m) => m.name === 'FormatGreeting'));
+
+    const refs = await rpc({ id: 5, method: 'tools/call', params: { name: 'csharp_find_references', arguments: { symbol: 'User.Greet' } } });
+    const refsData = (refs.json?.result as { structuredContent: { found: boolean; totalReturned: number } }).structuredContent;
+    assert.strictEqual(refsData.found, true);
+    assert.ok(refsData.totalReturned >= 2);
+
+    const tests = await rpc({ id: 6, method: 'tools/call', params: { name: 'csharp_list_tests', arguments: {} } });
+    assert.ok((tests.json?.result as { structuredContent: { totalCount: number } }).structuredContent.totalCount >= 2);
+
+    // Path traversal outside workspace must be rejected
+    const escape = await rpc({ id: 7, method: 'tools/call', params: { name: 'csharp_document_outline', arguments: { file: '../../../outside-secret.cs' } } });
+    assert.strictEqual((escape.json?.result as { isError?: boolean }).isError, true);
+
+    // Live unsaved editor diagnostics via MCP
+    const dirtyDoc = await vscode.workspace.openTextDocument({
+      language: 'csharp',
+      content: 'public class McpLiveCheck { public void Run() { int mcpUnused = 1; } }\n',
+    });
+    const liveDiags = await rpc({
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'csharp_get_diagnostics', arguments: { file: dirtyDoc.uri.toString() } },
+    });
+    const diagList = (liveDiags.json?.result as { structuredContent: { diagnostics: { code: string }[] } }).structuredContent.diagnostics;
+    assert.ok(diagList.some((d) => d.code === 'unused-variable'), 'MCP diagnostics should inspect live unsaved editor buffers');
+
+    // Resource read
+    const resRead = await rpc({ id: 9, method: 'resources/read', params: { uri: 'opencsharp://workspace/overview' } });
+    const resContents = (resRead.json?.result as { contents: { uri: string; text: string }[] }).contents;
+    assert.strictEqual(resContents[0].uri, 'opencsharp://workspace/overview');
+    assert.ok(JSON.parse(resContents[0].text).index.workspaceFiles >= 2);
+  });
+
   test('has no unresolved %key% placeholders in package.json', () => {
     const root = join(__dirname, '../..');
     const pkg = readFileSync(join(root, 'package.json'), 'utf8');

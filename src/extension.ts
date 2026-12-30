@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import { registerCsProj } from './csproj';
 import { registerDebugger } from './debugger';
-import { cleanupLooseRunDirs, registerLaunchpad } from './launchpad';
+import { registerLaunchpad, cleanupLooseRunDirs } from './launchpad';
+import { registerMcp, type McpEndpointInfo } from './mcp';
 import { registerMove } from './move';
 import { registerPaste } from './paste';
 import { registerProfiler } from './profiler';
@@ -21,6 +22,8 @@ export interface OpenCSharpApi {
   profileCosts(uri: vscode.Uri): string[];
   testCount(): number;
   settingsOpen(): boolean;
+  mcpRegistered(): boolean;
+  mcpEndpoint(): Promise<McpEndpointInfo | undefined>;
 }
 
 export function activate(context: vscode.ExtensionContext): OpenCSharpApi {
@@ -32,6 +35,10 @@ export function activate(context: vscode.ExtensionContext): OpenCSharpApi {
   const testing = registerTesting(workspace);
   const paste = registerPaste(workspace);
   const settings = registerSettingsPage();
+  const extVersion = typeof (context.extension?.packageJSON as { version?: unknown })?.version === 'string'
+    ? (context.extension.packageJSON as { version: string }).version
+    : '0.0.0';
+  const mcp = registerMcp(workspace, log, extVersion);
 
   context.subscriptions.push(
     log,
@@ -46,6 +53,7 @@ export function activate(context: vscode.ExtensionContext): OpenCSharpApi {
     ...testing.disposables,
     ...paste.disposables,
     ...settings.disposables,
+    ...mcp.disposables,
     ...registerMove(workspace),
     ...registerCsProj(workspace),
     ...registerRazor(),
@@ -62,6 +70,8 @@ export function activate(context: vscode.ExtensionContext): OpenCSharpApi {
     profileCosts: (uri) => profiler.shown.get(uri.toString()) ?? [],
     testCount: () => testing.testCount(),
     settingsOpen: () => settings.isOpen(),
+    mcpRegistered: () => mcp.isRegistered(),
+    mcpEndpoint: () => mcp.ensureEndpoint(),
   };
 }
 

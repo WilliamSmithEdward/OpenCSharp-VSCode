@@ -169,6 +169,14 @@ export const SECTIONS: Section[] = [
       { key: 'test.command', label: 'Custom Test Command', description: 'Override the command used by the Test Explorer (empty uses dotnet test).', type: 'string', defaultValue: '', placeholder: 'dotnet test' },
     ],
   },
+  {
+    id: 'mcp',
+    title: 'MCP Server',
+    subtitle: 'Zero-dependency loopback Streamable HTTP Model Context Protocol server for AI agents in VS Code.',
+    items: [
+      { key: 'mcp.enable', label: 'Enable Built-in MCP Server', description: 'Expose live C#/.NET semantic navigation, diagnostics, refactoring, build, and test tools to AI agents via mcpServerDefinitionProviders.', type: 'boolean', defaultValue: true },
+    ],
+  },
 ];
 
 const KNOWN_KEYS = new Map<string, SettingItem>(

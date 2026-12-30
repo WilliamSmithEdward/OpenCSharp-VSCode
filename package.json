@@ -41,7 +41,8 @@
     "mstest",
     "aspnet",
     "debugger",
-    "profiler"
+    "profiler",
+    "mcp"
   ],
   "main": "./out/extension.js",
   "l10n": "./l10n",
@@ -66,6 +67,12 @@
     }
   },
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "opencsharp.mcp",
+        "label": "%mcpServerDefinitionProviders.opencsharp.label%"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -885,6 +892,18 @@
             "restricted": true,
             "default": "",
             "description": "%configuration.Testing.test.command.description%"
+          }
+        }
+      },
+      {
+        "title": "%configuration.MCP.title%",
+        "properties": {
+          "opencsharp.mcp.enable": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "window",
+            "default": true,
+            "description": "%configuration.MCP.mcp.enable.description%"
           }
         }
       }

@@ -501,8 +501,13 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
           kind: 'info',
           label: workspace.indexing
             ? vscode.l10n.t('Indexing workspace...')
-            : vscode.l10n.t('{0} files, {1} symbols', workspace.workspaceFileCount, workspace.index.symbolCount),
-          tip: vscode.l10n.t('Workspace and .NET BCL stub index'),
+            : vscode.l10n.t('{0} files, {1} symbols', workspace.workspaceFileCount, workspace.workspaceSymbolCount),
+          tip: vscode.l10n.t(
+            'Workspace index ({0} files, {1} symbols) plus {2} .NET BCL/NuGet stub symbols',
+            workspace.workspaceFileCount,
+            workspace.workspaceSymbolCount,
+            workspace.index.stubSymbolCount,
+          ),
           icon: 'database',
         };
         return [infoRow, indexRow, ...GROUPS];
@@ -780,6 +785,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     openNugetOrgCmd,
     openCsprojCmd,
     workspace.onDidChange(scheduleTreeRefresh),
+    workspace.onDidChangeDeclarations(scheduleTreeRefresh),
     vscode.commands.registerCommand('opencsharp.runFile', async () => {
       if (!vscode.workspace.isTrusted) {
         void vscode.window.showWarningMessage(vscode.l10n.t('OpenCSharp cannot run .NET commands in an untrusted workspace.'));

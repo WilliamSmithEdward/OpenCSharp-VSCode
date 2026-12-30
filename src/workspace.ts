@@ -477,6 +477,11 @@ export class Workspace implements vscode.Disposable {
     return Math.max(0, this.index.files.size - this.stubs.size);
   }
 
+  /** Number of indexed workspace top-level C# symbols (excluding bundled BCL stubs and NuGet XML docs). */
+  get workspaceSymbolCount(): number {
+    return this.index.workspaceSymbolCount;
+  }
+
   /** True for bundled BCL stubs and NuGet XML doc stubs (never user-editable workspace files). */
   isStubUri(uri: vscode.Uri): boolean {
     const key = uri.toString();
@@ -1037,7 +1042,7 @@ export class Workspace implements vscode.Disposable {
 
       this.indexed = true;
       this.indexing = false;
-      this.log.info(`Indexed ${this.workspaceFileCount} workspace files (${this.index.symbolCount} symbols) in ${Date.now() - t0} ms`);
+      this.log.info(`Indexed ${this.workspaceFileCount} workspace files (${this.workspaceSymbolCount} symbols, ${this.index.stubSymbolCount} stub symbols) in ${Date.now() - t0} ms`);
       this.changed.fire();
     })();
     this.ready = job;

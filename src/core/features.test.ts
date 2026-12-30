@@ -2836,4 +2836,36 @@ public class Outer
       expect(isRealDocumentScheme(virtualScheme), `expected ${virtualScheme} to be excluded`).toBe(false);
     }
   });
+
+  it('tracks workspaceSymbolCount separately from bundled BCL/NuGet stub symbols', () => {
+    const idx = new Index();
+    const stubDoc = openDoc('file:///stubs/System.cs', 'namespace System { public class Object {} public class String {} }', true);
+    idx.set(stubDoc.info);
+    expect(idx.symbolCount).toBe(2);
+    expect(idx.workspaceSymbolCount).toBe(0);
+    expect(idx.stubSymbolCount).toBe(2);
+
+    const wsDoc = openDoc('file:///App/Program.cs', 'namespace App; public class Program {} public record Item(int Id);', false);
+    idx.set(wsDoc.info);
+    expect(idx.symbolCount).toBe(4);
+    expect(idx.workspaceSymbolCount).toBe(2);
+    expect(idx.stubSymbolCount).toBe(2);
+
+    // Replacing a workspace file updates workspaceSymbolCount without double-counting
+    const wsDocUpdated = openDoc('file:///App/Program.cs', 'namespace App; public class Program {}', false);
+    idx.set(wsDocUpdated.info);
+    expect(idx.symbolCount).toBe(3);
+    expect(idx.workspaceSymbolCount).toBe(1);
+    expect(idx.stubSymbolCount).toBe(2);
+
+    idx.delete(wsDocUpdated.uri);
+    expect(idx.symbolCount).toBe(2);
+    expect(idx.workspaceSymbolCount).toBe(0);
+    expect(idx.stubSymbolCount).toBe(2);
+
+    idx.clear();
+    expect(idx.symbolCount).toBe(0);
+    expect(idx.workspaceSymbolCount).toBe(0);
+    expect(idx.stubSymbolCount).toBe(0);
+  });
 });

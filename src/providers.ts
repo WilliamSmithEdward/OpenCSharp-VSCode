@@ -203,8 +203,9 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
     const ver = workspace.targetVersion(ed.document.uri);
     const verText = ver ? `C# ${ver}` : 'C#';
     const fileCount = workspace.workspaceFileCount;
+    const symCount = workspace.workspaceSymbolCount;
     statusBar.text = `$(symbol-class) ${verText} · ${fileCount} files`;
-    statusBar.tooltip = vscode.l10n.t('OpenCSharp: {0} files, {1} symbols indexed', fileCount, workspace.index.symbolCount);
+    statusBar.tooltip = vscode.l10n.t('OpenCSharp: {0} files, {1} symbols indexed', fileCount, symCount);
     statusBar.show();
 
     const tfms = workspace.availableTfms();

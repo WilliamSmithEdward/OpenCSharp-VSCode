@@ -116,7 +116,7 @@
   "Update namespaces for {0} moved C# files?": "Update namespaces for {0} moved C# files?",
   "Updating C# namespaces...": "Updating C# namespaces...",
   "Workspace": "Workspace",
-  "Workspace and .NET BCL stub index": "Workspace and .NET BCL stub index",
+  "Workspace index ({0} files, {1} symbols) plus {2} .NET BCL/NuGet stub symbols": "Workspace index ({0} files, {1} symbols) plus {2} .NET BCL/NuGet stub symbols",
   "blazor": "blazor",
   "classlib": "classlib",
   "console": "console",

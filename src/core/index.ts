@@ -49,9 +49,20 @@ export class Index {
   private cachedGlobalStaticUsings?: Set<string>;
   private children?: Map<string, Sym[]>;
   private _symbolCount = 0;
+  private _workspaceSymbolCount = 0;
 
   get symbolCount(): number {
     return this._symbolCount;
+  }
+
+  /** Number of indexed top-level symbols from workspace files (excluding BCL and NuGet stubs). */
+  get workspaceSymbolCount(): number {
+    return this._workspaceSymbolCount;
+  }
+
+  /** Number of indexed top-level symbols from bundled BCL and NuGet stubs. */
+  get stubSymbolCount(): number {
+    return Math.max(0, this._symbolCount - this._workspaceSymbolCount);
   }
 
   get globalUsings(): ReadonlySet<string> {
@@ -161,6 +172,7 @@ export class Index {
     this.cachedGlobalStaticUsings = undefined;
     this.children = undefined;
     this._symbolCount = 0;
+    this._workspaceSymbolCount = 0;
   }
 
   set(info: FileInfo): void {
@@ -190,6 +202,7 @@ export class Index {
 
       if (isTopLevel) {
         this._symbolCount++;
+        if (!info.isStub) this._workspaceSymbolCount++;
         if (sym.namespace) {
           const nsList = this.byNamespace.get(sym.namespace);
           if (nsList) nsList.push(sym);
@@ -256,6 +269,7 @@ export class Index {
 
       if (isTopLevel) {
         this._symbolCount = Math.max(0, this._symbolCount - 1);
+        if (!info.isStub) this._workspaceSymbolCount = Math.max(0, this._workspaceSymbolCount - 1);
         if (sym.namespace) namespaces.add(sym.namespace);
         const ch = sym.name[0]?.toLowerCase();
         if (ch) chars.add(ch);

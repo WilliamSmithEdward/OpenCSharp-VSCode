@@ -162,7 +162,7 @@ export function registerTodos(workspace: Workspace): { disposables: vscode.Dispo
         for (const ed of editors) update(ed);
       }),
       vscode.workspace.onDidChangeTextDocument((e) => {
-        if (disposed || e.document.languageId !== 'csharp' || !isRealDocumentUri(e.document.uri) || workspace.isStubUri(e.document.uri)) return;
+        if (disposed || e.contentChanges.length === 0 || e.document.languageId !== 'csharp' || !isRealDocumentUri(e.document.uri) || workspace.isStubUri(e.document.uri)) return;
         const key = e.document.uri.toString();
         if (vscode.window.visibleTextEditors.some((v) => v.document.uri.toString() === key)) {
           scheduleTodo(key);
@@ -524,7 +524,7 @@ export function registerProviders(workspace: Workspace, tools: ToolsController):
       }
     }),
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.document.languageId === 'csharp' && isRealDocumentUri(e.document.uri) && !workspace.isStubUri(e.document.uri)) {
+      if (e.contentChanges.length > 0 && e.document.languageId === 'csharp' && isRealDocumentUri(e.document.uri) && !workspace.isStubUri(e.document.uri)) {
         scheduleDiag(e.document);
       }
     }),

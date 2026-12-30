@@ -268,6 +268,9 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       scheduleDiskBuild(newUri, true);
     }
   });
+  const onWorkspaceFolders = vscode.workspace.onDidChangeWorkspaceFolders((e) => {
+    for (const folder of e.removed) deleteUnderUri(folder.uri);
+  });
 
   const cmd = vscode.commands.registerCommand('opencsharp.analyseWorkspace', () => void analyseWorkspace());
 
@@ -290,6 +293,7 @@ export function registerTools(log: vscode.LogOutputChannel, workspace?: Workspac
       onDiskDelete,
       onDeleteFiles,
       onRenameFiles,
+      onWorkspaceFolders,
       onSave,
       cmd,
     ],

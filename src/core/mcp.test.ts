@@ -141,6 +141,8 @@ describe('MCP protocol core and security validators', () => {
     const searchDef = MCP_TOOLS.find((t) => t.name === 'csharp_search_symbols')!;
     expect(validateToolArguments(searchDef, {}).ok).toBe(false);
     expect(validateToolArguments(searchDef, { query: 'Foo', extra: 1 }).ok).toBe(false);
+    expect(validateToolArguments(searchDef, { query: 'Foo', toString: 'x' }).ok).toBe(false);
+    expect(validateToolArguments(searchDef, { query: 'Foo', constructor: 'x' }).ok).toBe(false);
     expect(validateToolArguments(searchDef, { query: 'Foo', kind: 'bogus' }).ok).toBe(false);
     expect(validateToolArguments(searchDef, { query: 'Foo', limit: 9999 }).ok).toBe(false);
     expect(validateToolArguments(searchDef, { query: 'Foo', limit: 1.5 }).ok).toBe(false);

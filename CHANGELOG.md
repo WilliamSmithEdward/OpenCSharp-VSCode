@@ -2,10 +2,13 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
-## Unreleased
+## 1.1.0
+
+Adds a built-in, zero-dependency Model Context Protocol (MCP) server for AI agents in VS Code using Streamable HTTP (`mcpServerDefinitionProviders`).
 
 ### Added
-- **Built-in MCP Server (`mcpServerDefinitionProviders`)**: Added a zero-dependency, lazily started loopback Streamable HTTP Model Context Protocol (MCP) server inside the extension host (`vscode.lm.registerMcpServerDefinitionProvider` + `McpHttpServerDefinition`) sharing OpenCSharp's live in-memory workspace index and open editor buffers, configurable via `opencsharp.mcp.enable`. Exposes 12 semantic C#/.NET tools with JSON Schema `inputSchema`/`outputSchema`, `structuredContent`, and tool annotations (`csharp_workspace_overview`, `csharp_search_symbols`, `csharp_inspect_symbol`, `csharp_find_references`, `csharp_type_hierarchy`, `csharp_document_outline`, `csharp_get_diagnostics`, `csharp_rename_symbol`, `csharp_format_and_organize`, `csharp_list_tests`, `csharp_build_project`, `csharp_run_tests`) plus 3 live JSON resources (`opencsharp://workspace/overview`, `opencsharp://workspace/diagnostics`, `opencsharp://workspace/tests`), hardened with a per-session 256-bit Bearer token (`timingSafeEqual`), strict `Host` pinning, `Origin` rejection, 1 MB body limit, workspace-root path confinement, and Workspace Trust gating.
+- **Built-in MCP Server (`mcpServerDefinitionProviders`)**: Added a zero-dependency, lazily started loopback Streamable HTTP Model Context Protocol (MCP) server inside the extension host (`vscode.lm.registerMcpServerDefinitionProvider` + `McpHttpServerDefinition`) sharing OpenCSharp's live in-memory workspace index and open editor buffers, configurable via `opencsharp.mcp.enable`. Exposes 12 semantic C#/.NET tools with JSON Schema `inputSchema`/`outputSchema`, `structuredContent`, and tool annotations (`csharp_workspace_overview`, `csharp_search_symbols`, `csharp_inspect_symbol`, `csharp_find_references`, `csharp_type_hierarchy`, `csharp_document_outline`, `csharp_get_diagnostics`, `csharp_rename_symbol`, `csharp_format_and_organize`, `csharp_list_tests`, `csharp_build_project`, `csharp_run_tests`) plus 3 live JSON resources (`opencsharp://workspace/overview`, `opencsharp://workspace/diagnostics`, `opencsharp://workspace/tests`).
+- **Loopback Security & Reliability Hardening**: Per-session 256-bit Bearer authentication (`timingSafeEqual`), strict `Host` pinning, `Origin` rejection, 1 MB payload cap with early `Content-Length` `413` handling, concurrent HTTP backpressure (`429`), client-disconnect cancellation, two-stage workspace-root path confinement (lexical + `realpathSync`) with multi-root folder support, indexed project/solution target validation, sanitized test filters, serialized `dotnet` execution, and Workspace Trust gating.
 
 ## 1.0.4
 

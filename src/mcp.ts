@@ -1152,11 +1152,16 @@ export function registerMcp(
         }
       }
 
-      const changed = text !== doc.src;
+      let changed = text !== doc.src;
       if (changed) {
         const wsEdit = new vscode.WorkspaceEdit();
         wsEdit.replace(uri, rangeOf(doc, { start: 0, end: doc.src.length }), text);
-        await vscode.workspace.applyEdit(wsEdit);
+        const applied = await vscode.workspace.applyEdit(wsEdit);
+        changed = applied;
+        if (!applied) {
+          usingsChanged = false;
+          formatted = false;
+        }
       }
 
       return {
@@ -1188,7 +1193,8 @@ export function registerMcp(
       cmdArgs.push('-v', 'q');
 
       const { exitCode, stdout, stderr } = await runDotnetProcess(exe, cmdArgs, cwd, signal);
-      const parsed = parseMsBuildOutput(`${stdout}\n${stderr}`).slice(0, MAX_DIAG_OUTPUT);
+      const combinedOutput = `${stdout}\n${stderr}`.trim();
+      const parsed = parseMsBuildOutput(combinedOutput).slice(0, MAX_DIAG_OUTPUT);
       const diagnostics = parsed.map((d) => {
         const baseDir = d.project && isAbsolute(d.project) ? dirname(d.project) : cwd;
         const abs = resolve(baseDir, d.file);
@@ -1208,6 +1214,7 @@ export function registerMcp(
         errorCount: diagnostics.filter((d) => d.severity === 'error').length,
         warningCount: diagnostics.filter((d) => d.severity === 'warning').length,
         diagnostics,
+        ...(exitCode !== 0 && diagnostics.length === 0 && combinedOutput ? { output: combinedOutput.slice(-2000) } : {}),
       };
     },
 
@@ -1297,8 +1304,13 @@ export function registerMcp(
     'opencsharp://workspace/tests': () => buildTestList({}),
   };
 
-  const readJsonBody = (req: IncomingMessage): Promise<{ ok: true; payload: unknown } | { ok: false; status: number; message: string }> => (
-    new Promise((resolveBody) => {
+  const readJsonBody = (req: IncomingMessage): Promise<{ ok: true; payload: unknown } | { ok: false; status: number; message: string }> => {
+    const declaredLen = Number(req.headers['content-length']);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_MCP_BODY_BYTES) {
+      req.pause();
+      return Promise.resolve({ ok: false, status: 413, message: 'Payload Too Large' });
+    }
+    return new Promise((resolveBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
       let tooLarge = false;
@@ -1334,8 +1346,8 @@ export function registerMcp(
         }
       });
       req.on('error', () => finish({ ok: false, status: 400, message: 'Request stream error' }));
-    })
-  );
+    });
+  };
 
   const sendJson = (
     res: ServerResponse,
@@ -1482,7 +1494,7 @@ export function registerMcp(
         });
       });
       srv.headersTimeout = 10_000;
-      srv.requestTimeout = 65_000;
+      srv.requestTimeout = 135_000;
       srv.keepAliveTimeout = 5_000;
       srv.once('error', (err) => {
         log.warn(`OpenCSharp MCP loopback server failed to start: ${err.message}`);

@@ -439,6 +439,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         errorCount: { type: 'integer' },
         warningCount: { type: 'integer' },
         diagnostics: { type: 'array' },
+        output: { type: 'string' },
       },
       required: ['succeeded', 'exitCode', 'cwd', 'errorCount', 'warningCount', 'diagnostics'],
     },
@@ -524,7 +525,7 @@ export function validateToolArguments(
 
   if (def.inputSchema.additionalProperties === false) {
     for (const k of Object.keys(args)) {
-      if (!(k in props)) {
+      if (!Object.prototype.hasOwnProperty.call(props, k)) {
         return { ok: false, error: `Unknown argument '${k}' for tool '${def.name}'.` };
       }
     }

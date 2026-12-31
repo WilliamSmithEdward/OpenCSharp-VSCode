@@ -4,7 +4,7 @@
  * semantic navigation, diagnostics, refactoring, build, and test tools.
  *
  * Security model:
- * - Lazily bound strictly to `127.0.0.1` on an ephemeral port (`0`).
+ * - Bound strictly to `127.0.0.1` on an ephemeral port (`0`) when MCP definitions are provided.
  * - Per-session 256-bit random Bearer token verified in constant time.
  * - Strict `Host` pinning (`127.0.0.1:<port>`) and `Origin` rejection.
  * - Request body cap (1 MB) and strict workspace-root path confinement.
@@ -49,6 +49,16 @@ const MAX_SYMBOL_MEMBERS = 200;
 const MAX_HIERARCHY_ITEMS = 200;
 const MAX_INFLIGHT_HTTP = 16;
 const MAX_CONCURRENT_DOTNET = 1;
+const PROTECTED_WRITE_SEGMENTS = new Set(['bin', 'obj', '.git', 'node_modules', '.vs', 'testresults']);
+
+function hasProtectedWriteSegment(uri: vscode.Uri): boolean {
+  const norm = (uri.scheme === 'file' ? uri.fsPath : uri.path).replace(/\\/g, '/').toLowerCase();
+  const segments = norm.split('/');
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (PROTECTED_WRITE_SEGMENTS.has(segments[i])) return true;
+  }
+  return false;
+}
 
 interface McpHttpDefinitionLike {
   readonly label: string;
@@ -83,6 +93,7 @@ export interface McpController {
   disposables: vscode.Disposable[];
   ensureEndpoint(): Promise<McpEndpointInfo | undefined>;
   isRegistered(): boolean;
+  provideCount(): number;
 }
 
 function realOrNormalized(p: string): string {
@@ -777,10 +788,11 @@ export function registerMcp(
 
     csharp_search_symbols: async (args) => {
       await workspace.ready;
+      const includeStubs = args.includeStubs === true;
+      if (includeStubs) await workspace.ensureStubs();
       workspace.flush();
       const query = String(args.query ?? '').trim().toLowerCase();
       const kind = typeof args.kind === 'string' ? args.kind : undefined;
-      const includeStubs = args.includeStubs === true;
       const limit = typeof args.limit === 'number' ? Math.min(200, Math.max(1, args.limit)) : 50;
 
       const matched: Sym[] = [];
@@ -816,6 +828,7 @@ export function registerMcp(
     },
 
     csharp_inspect_symbol: async (args) => {
+      await workspace.ensureStubs();
       const target = await resolveSymbolTarget(args);
       const includeInherited = args.includeInherited !== false;
       if (!target.sym && !target.localName) {
@@ -1052,9 +1065,17 @@ export function registerMcp(
       }
 
       const uri = resolveWorkspaceFileUri(String(args.file ?? ''));
-      if (workspace.excluded(uri)) {
+      if (workspace.excluded(uri) || hasProtectedWriteSegment(uri)) {
         throw new Error(`Cannot rename symbols inside excluded file '${displayPath(uri)}'.`);
       }
+      const openVersions = new Map<string, number>();
+      const snapshotOpenVersion = (targetUri: vscode.Uri): void => {
+        const key = targetUri.toString();
+        if (openVersions.has(key)) return;
+        const openTd = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === key);
+        if (openTd) openVersions.set(key, openTd.version);
+      };
+      snapshotOpenVersion(uri);
       const { doc } = await loadLiveDoc(uri);
       if (!doc.src) throw new Error(`File '${displayPath(uri)}' is empty or unreadable.`);
       const off = offsetOf(doc, new vscode.Position(Number(args.line) - 1, Number(args.column) - 1));
@@ -1069,6 +1090,8 @@ export function registerMcp(
       let editCount = 0;
 
       const recordEdit = (targetUri: vscode.Uri, targetDoc: Text, span: { start: number; end: number }): void => {
+        if (workspace.excluded(targetUri) || hasProtectedWriteSegment(targetUri)) return;
+        snapshotOpenVersion(targetUri);
         const range = rangeOf(targetDoc, span);
         wsEdit.replace(targetUri, range, newName);
         const key = targetUri.toString();
@@ -1093,6 +1116,14 @@ export function registerMcp(
         });
       }
 
+      if (!dryRun) {
+        for (const [key, ver] of openVersions) {
+          const cur = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === key);
+          if (!cur || cur.version !== ver) {
+            throw new Error(`Aborted rename because '${displayPath(vscode.Uri.parse(key))}' was modified concurrently. Retry the rename.`);
+          }
+        }
+      }
       const applied = dryRun ? false : await vscode.workspace.applyEdit(wsEdit);
       const oldName = target.kind === 'local'
         ? (target.hits[0] ? doc.src.slice(target.hits[0].span.start, target.hits[0].span.end) : '')
@@ -1115,11 +1146,14 @@ export function registerMcp(
       await workspace.ready;
       workspace.flush();
       const uri = resolveWorkspaceFileUri(String(args.file ?? ''));
-      if (workspace.excluded(uri)) {
+      if (workspace.excluded(uri) || hasProtectedWriteSegment(uri)) {
         throw new Error(`Cannot modify excluded file '${displayPath(uri)}'.`);
       }
       const doOrganize = args.organizeUsings !== false;
       const doFormat = args.format !== false;
+      const uriKey = uri.toString();
+      const openBefore = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uriKey);
+      const versionBefore = openBefore?.version;
       const { doc } = await loadLiveDoc(uri);
       if (!doc.src) throw new Error(`File '${displayPath(uri)}' is empty or unreadable.`);
 
@@ -1154,6 +1188,12 @@ export function registerMcp(
 
       let changed = text !== doc.src;
       if (changed) {
+        if (versionBefore !== undefined) {
+          const cur = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uriKey);
+          if (!cur || cur.version !== versionBefore) {
+            throw new Error(`Aborted formatting because '${displayPath(uri)}' was modified concurrently. Retry the operation.`);
+          }
+        }
         const wsEdit = new vscode.WorkspaceEdit();
         wsEdit.replace(uri, rangeOf(doc, { start: 0, end: doc.src.length }), text);
         const applied = await vscode.workspace.applyEdit(wsEdit);
@@ -1315,12 +1355,7 @@ export function registerMcp(
       let total = 0;
       let tooLarge = false;
       let done = false;
-      const finish = (res: { ok: true; payload: unknown } | { ok: false; status: number; message: string }): void => {
-        if (done) return;
-        done = true;
-        resolveBody(res);
-      };
-      req.on('data', (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         if (tooLarge) return;
         total += chunk.length;
         if (total > MAX_MCP_BODY_BYTES) {
@@ -1331,8 +1366,8 @@ export function registerMcp(
           return;
         }
         chunks.push(chunk);
-      });
-      req.on('end', () => {
+      };
+      const onEnd = (): void => {
         if (tooLarge) return;
         const raw = Buffer.concat(chunks).toString('utf8');
         if (!raw.trim()) {
@@ -1344,8 +1379,24 @@ export function registerMcp(
         } catch {
           finish({ ok: false, status: 400, message: 'Parse error: invalid JSON' });
         }
-      });
-      req.on('error', () => finish({ ok: false, status: 400, message: 'Request stream error' }));
+      };
+      const onError = (): void => finish({ ok: false, status: 400, message: 'Request stream error' });
+      const onClose = (): void => {
+        if (!req.complete) finish({ ok: false, status: 400, message: 'Client disconnected' });
+      };
+      const finish = (res: { ok: true; payload: unknown } | { ok: false; status: number; message: string }): void => {
+        if (done) return;
+        done = true;
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('close', onClose);
+        resolveBody(res);
+      };
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+      req.on('close', onClose);
     });
   };
 
@@ -1403,10 +1454,14 @@ export function registerMcp(
 
     inflightHttp++;
     const abortCtrl = new AbortController();
-    const onClose = (): void => {
+    const onReqClose = (): void => {
+      if (!req.complete && !res.writableEnded) abortCtrl.abort();
+    };
+    const onResClose = (): void => {
       if (!res.writableEnded) abortCtrl.abort();
     };
-    res.on('close', onClose);
+    req.on('close', onReqClose);
+    res.on('close', onResClose);
     try {
       const parsed = await readJsonBody(req);
       if (!parsed.ok) {
@@ -1449,7 +1504,8 @@ export function registerMcp(
       }
       sendJson(res, 200, response, undefined, negotiated);
     } finally {
-      res.off('close', onClose);
+      req.off('close', onReqClose);
+      res.off('close', onResClose);
       inflightHttp = Math.max(0, inflightHttp - 1);
     }
   };
@@ -1556,24 +1612,31 @@ export function registerMcp(
   });
 
   let registered = false;
+  let provideCalls = 0;
   if (typeof lm.lm?.registerMcpServerDefinitionProvider === 'function' && typeof lm.McpHttpServerDefinition === 'function') {
     const HttpDef = lm.McpHttpServerDefinition;
     const provider: McpProviderLike = {
       onDidChangeMcpServerDefinitions: changedEmitter.event,
-      provideMcpServerDefinitions: () => {
-        if (disposed || !isEnabled()) return [];
+      provideMcpServerDefinitions: async (token) => {
+        provideCalls++;
+        if (disposed || !isEnabled() || token?.isCancellationRequested) return [];
+        const ep = await ensureEndpoint();
+        if (!ep || disposed || !isEnabled() || token?.isCancellationRequested) return [];
         return [
           new HttpDef(
             'OpenCSharp C# & .NET',
-            vscode.Uri.parse('http://127.0.0.1:0/mcp'),
-            {},
+            vscode.Uri.parse(ep.url),
+            { Authorization: `Bearer ${ep.token}` },
             extensionVersion,
           ),
         ];
       },
-      resolveMcpServerDefinition: async (def) => {
+      resolveMcpServerDefinition: async (def, token) => {
+        if (token?.isCancellationRequested || disposed || !isEnabled()) {
+          return undefined as unknown as McpHttpDefinitionLike;
+        }
         const ep = await ensureEndpoint();
-        if (!ep) return undefined as unknown as McpHttpDefinitionLike;
+        if (!ep || token?.isCancellationRequested) return undefined as unknown as McpHttpDefinitionLike;
         return new HttpDef(
           def.label,
           vscode.Uri.parse(ep.url),
@@ -1590,5 +1653,6 @@ export function registerMcp(
     disposables,
     ensureEndpoint,
     isRegistered: () => registered,
+    provideCount: () => provideCalls,
   };
 }

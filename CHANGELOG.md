@@ -2,6 +2,15 @@
 
 All notable changes to OpenCSharp are documented in this file.
 
+## 1.1.1
+
+Fixes MCP server visibility in VS Code's Customizations -> MCP Servers view, supports Agent Host forwarding, and hardens loopback HTTP and write guards.
+
+### Fixed
+- **Customizations -> MCP Servers Discovery**: Added `onStartupFinished` and `workspaceContains:**/*.cs` to `activationEvents` so OpenCSharp registers its MCP server definition immediately (even in empty, non-C#, or loose-file windows where VS Code's Customizations -> MCP Servers view does not trigger lazy collection activation), while deferring bundled BCL stub loading and `dotnet` SDK probing until C# content is present or Launchpad is opened.
+- **Agent Host Forwarding**: Bound the loopback HTTP server inside `provideMcpServerDefinitions()` so forwarded agent sessions (which skip `resolveMcpServerDefinition()`) receive the live `http://127.0.0.1:<port>/mcp` endpoint and Bearer authentication header, while keeping `resolveMcpServerDefinition()` to refresh on restarts or cached loads.
+- **MCP Security & Protocol Hardening**: Marked `opencsharp.mcp.enable` as restricted in untrusted workspaces, enforced `application/json` on `POST` (`415`), returned `202` for client JSON-RPC responses, cleaned up aborted request streams on client disconnect, added case-insensitive protected directory and concurrent-edit `document.version` guards before applying refactoring or formatting edits, and constructed validated tool arguments with null-prototype objects.
+
 ## 1.1.0
 
 Adds a built-in, zero-dependency Model Context Protocol (MCP) server for AI agents in VS Code using Streamable HTTP (`mcpServerDefinitionProviders`).

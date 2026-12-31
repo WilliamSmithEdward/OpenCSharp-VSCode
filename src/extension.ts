@@ -23,6 +23,7 @@ export interface OpenCSharpApi {
   testCount(): number;
   settingsOpen(): boolean;
   mcpRegistered(): boolean;
+  mcpProvideCount(): number;
   mcpEndpoint(): Promise<McpEndpointInfo | undefined>;
 }
 
@@ -71,6 +72,7 @@ export function activate(context: vscode.ExtensionContext): OpenCSharpApi {
     testCount: () => testing.testCount(),
     settingsOpen: () => settings.isOpen(),
     mcpRegistered: () => mcp.isRegistered(),
+    mcpProvideCount: () => mcp.provideCount(),
     mcpEndpoint: () => mcp.ensureEndpoint(),
   };
 }

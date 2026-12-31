@@ -204,6 +204,11 @@ suite('OpenCSharp VS Code integration', () => {
 
   test('exposes Streamable HTTP MCP server with live C# tools and security guards', async () => {
     assert.strictEqual(api.mcpRegistered(), true, 'McpServerDefinitionProvider should register on VS Code >= 1.101');
+    const deadline = Date.now() + 3000;
+    while (api.mcpProvideCount() === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(api.mcpProvideCount() >= 1, 'VS Code extension host should invoke provideMcpServerDefinitions');
     const ep = await api.mcpEndpoint();
     assert.ok(ep, 'MCP loopback endpoint should start lazily');
     assert.match(ep.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
@@ -329,9 +334,25 @@ suite('OpenCSharp VS Code integration', () => {
     assert.ok(JSON.parse(resContents[0].text).index.workspaceFiles >= 2);
   });
 
-  test('has no unresolved %key% placeholders in package.json', () => {
+  test('has no unresolved %key% placeholders in package.json and activates on startup for MCP discovery', () => {
     const root = join(__dirname, '../..');
     const pkg = readFileSync(join(root, 'package.json'), 'utf8');
+    const parsed = JSON.parse(pkg) as {
+      activationEvents?: string[];
+      capabilities?: { untrustedWorkspaces?: { restrictedConfigurations?: string[] } };
+    };
+    assert.ok(
+      parsed.activationEvents?.includes('onStartupFinished'),
+      'package.json must include onStartupFinished so Customizations -> MCP Servers discovers OpenCSharp without requiring a C# workspace first',
+    );
+    assert.ok(
+      parsed.activationEvents?.includes('workspaceContains:**/*.cs'),
+      'package.json must include workspaceContains:**/*.cs for loose C# workspaces',
+    );
+    assert.ok(
+      parsed.capabilities?.untrustedWorkspaces?.restrictedConfigurations?.includes('opencsharp.mcp.enable'),
+      'opencsharp.mcp.enable must be listed in untrustedWorkspaces.restrictedConfigurations',
+    );
     const nls = JSON.parse(readFileSync(join(root, 'package.nls.json'), 'utf8')) as Record<string, string>;
     for (const m of pkg.matchAll(/"%([^%]+)%"/g)) {
       assert.ok(m[1] in nls, `Missing package.nls.json entry for %${m[1]}%`);

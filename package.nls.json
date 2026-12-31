@@ -89,6 +89,9 @@
   "configuration.CodeLensandInlayHints.inlayHints.varTypes.description": "Show inferred types beside `var` local variable declarations.",
   "configuration.CodeLensandInlayHints.inlayHints.returnTypes.description": "Show inferred return types on lambda expressions.",
   "configuration.CodeLensandInlayHints.todo.keywords.description": "Keywords highlighted in C# comments.",
+  "mcpServerDefinitionProviders.opencsharp.label": "OpenCSharp C# & .NET",
   "configuration.Testing.title": "Testing",
-  "configuration.Testing.test.command.description": "Custom test runner command. Leave empty to use `dotnet test`."
+  "configuration.Testing.test.command.description": "Custom test runner command. Leave empty to use `dotnet test`.",
+  "configuration.MCP.title": "MCP Server",
+  "configuration.MCP.mcp.enable.description": "Expose OpenCSharp's built-in loopback Streamable HTTP MCP server to AI agents in VS Code."
 }

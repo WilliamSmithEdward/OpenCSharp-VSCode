@@ -2,7 +2,7 @@
   "name": "opencsharp",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -41,7 +41,8 @@
     "mstest",
     "aspnet",
     "debugger",
-    "profiler"
+    "profiler",
+    "mcp"
   ],
   "main": "./out/extension.js",
   "l10n": "./l10n",
@@ -66,6 +67,12 @@
     }
   },
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "opencsharp.mcp",
+        "label": "%mcpServerDefinitionProviders.opencsharp.label%"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -887,6 +894,18 @@
             "description": "%configuration.Testing.test.command.description%"
           }
         }
+      },
+      {
+        "title": "%configuration.MCP.title%",
+        "properties": {
+          "opencsharp.mcp.enable": {
+            "type": "boolean",
+            "order": 0,
+            "scope": "window",
+            "default": true,
+            "description": "%configuration.MCP.mcp.enable.description%"
+          }
+        }
       }
     ]
   },
@@ -909,7 +928,7 @@
     "@azure/identity": {
       "@azure/msal-node": "7.1.1"
     },
-    "glob": "14.0.6",
+    "glob": "15.0.20",
     "minimatch": "11.0.31"
   },
   "devDependencies": {

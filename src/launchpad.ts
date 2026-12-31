@@ -432,6 +432,7 @@ async function runDotnetTask(name: string, args: string[], folder?: vscode.Works
 
 export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputChannel): vscode.Disposable[] {
   let disposed = false;
+  let sdkProbed = false;
   let sdkRefreshSeq = 0;
   let sdkVersion: string | undefined;
   let activeExe = 'dotnet';
@@ -440,6 +441,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   const refreshSdk = async (): Promise<void> => {
     if (disposed) return;
+    sdkProbed = true;
     const seq = ++sdkRefreshSeq;
     const folder = activeFolder();
     const exe = dotnetExecutable(folder?.uri);
@@ -454,7 +456,15 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     await vscode.commands.executeCommand('setContext', 'opencsharp.dotnetFound', sdkVersion !== undefined);
     if (!disposed) emitter.fire(undefined);
   };
-  void refreshSdk();
+  const ensureSdkProbed = (): void => {
+    if (!sdkProbed && !disposed) void refreshSdk();
+  };
+  const hasCSharpContext = (): boolean => (
+    workspace.workspaceFileCount > 0
+    || workspace.index.projects.size > 0
+    || vscode.workspace.textDocuments.some((d) => !d.isClosed && d.languageId === 'csharp' && isRealDocumentUri(d.uri))
+  );
+  if (hasCSharpContext()) ensureSdkProbed();
 
   const provider: vscode.TreeDataProvider<TreeRow> = {
     onDidChangeTreeData: emitter.event,
@@ -481,6 +491,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
     },
     getChildren(row) {
       if (!row) {
+        ensureSdkProbed();
         const multiSuffix = installedSdks.length > 1 ? ` (${installedSdks.length} SDKs)` : '';
         const sdkLabel = sdkVersion
           ? `${vscode.l10n.t('.NET SDK {0}', sdkVersion)}${multiSuffix}`
@@ -752,6 +763,7 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
   };
   const scheduleTreeRefresh = (): void => {
     if (disposed) return;
+    if (!sdkProbed && hasCSharpContext()) ensureSdkProbed();
     if (treeDebounce) clearTimeout(treeDebounce);
     treeDebounce = setTimeout(() => {
       treeDebounce = undefined;
@@ -772,6 +784,14 @@ export function registerLaunchpad(workspace: Workspace, log: vscode.LogOutputCha
 
   return [
     view,
+    view.onDidChangeVisibility((e) => {
+      if (e.visible) ensureSdkProbed();
+    }),
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (!sdkProbed && !doc.isClosed && doc.languageId === 'csharp' && isRealDocumentUri(doc.uri)) {
+        ensureSdkProbed();
+      }
+    }),
     emitter,
     globalJsonWatcher,
     globalJsonWatcher.onDidChange(scheduleRefreshSdk),

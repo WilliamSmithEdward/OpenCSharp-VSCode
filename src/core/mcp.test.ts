@@ -155,6 +155,11 @@ describe('MCP protocol core and security validators', () => {
     ], ctx) as JsonRpcResponse[];
     expect(batch).toEqual([{ jsonrpc: '2.0', id: 10, result: {} }]);
 
+    const clientResultResp = await handleMcpPayload({ jsonrpc: '2.0', id: 99, result: {} }, ctx);
+    expect(clientResultResp).toBeNull();
+    const clientErrorResp = await handleMcpPayload({ jsonrpc: '2.0', id: 100, error: { code: -32000, message: 'err' } }, ctx);
+    expect(clientErrorResp).toBeNull();
+
     const tooBig = await handleMcpPayload(
       Array.from({ length: MAX_MCP_BATCH_SIZE + 1 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' })),
       ctx,
@@ -186,6 +191,7 @@ describe('MCP protocol core and security validators', () => {
     expect(validateLoopbackHttpRequest({ ...base, method: 'GET' })).toMatchObject({ ok: false, status: 405, allow: 'POST' });
     expect(validateLoopbackHttpRequest({ ...base, method: 'DELETE' })).toMatchObject({ ok: false, status: 405, allow: 'POST' });
     expect(validateLoopbackHttpRequest({ ...base, contentType: 'text/plain' }).status).toBe(415);
+    expect(validateLoopbackHttpRequest({ ...base, contentType: undefined }).status).toBe(415);
 
     expect(isPathInsideRoots('/work/app/Program.cs', ['/work/app'], false)).toBe(true);
     expect(isPathInsideRoots('/work/app', ['/work/app'], false)).toBe(true);

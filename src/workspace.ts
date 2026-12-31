@@ -152,6 +152,8 @@ export class Workspace implements vscode.Disposable {
   startupProjectUri?: string;
 
   private disposed = false;
+  private bclStubsLoaded = false;
+  private bclStubsPromise?: Promise<void>;
   private readSeq = 0;
   private scanSeq = 0;
   private readonly open = new Map<string, { version: number; doc: Doc }>();
@@ -185,6 +187,7 @@ export class Workspace implements vscode.Disposable {
     const watcher = vscode.workspace.createFileSystemWatcher('**/*.cs');
     const fromDisk = (uri: vscode.Uri): void => {
       if (this.disposed) return;
+      void this.ensureStubs();
       const key = uri.toString();
       const openTd = vscode.workspace.textDocuments.find((d) => d.uri.toString() === key && !d.isClosed);
       if (!openTd && this.open.has(key)) {
@@ -198,6 +201,7 @@ export class Workspace implements vscode.Disposable {
     const projWatcher = vscode.workspace.createFileSystemWatcher('**/*.csproj');
     const onProj = (uri: vscode.Uri): void => {
       if (this.disposed) return;
+      void this.ensureStubs();
       void this.indexProject(uri).then(fireChanged);
     };
 
@@ -455,6 +459,8 @@ export class Workspace implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    this.bclStubsLoaded = false;
+    this.bclStubsPromise = undefined;
     this.scanSeq++;
     for (const d of this.disposables) d.dispose();
     this.open.clear();
@@ -699,6 +705,7 @@ export class Workspace implements vscode.Disposable {
     this.reads.delete(key);
     const prev = this.index.files.get(key);
     const prevFp = prev ? declarationFingerprint(prev) : '';
+    void this.ensureStubs();
     const d = openDoc(key, src, false, this.activeDefines(document.uri));
     this.open.set(key, { version: document.version, doc: d });
     this.index.set(d.info);
@@ -962,6 +969,31 @@ export class Workspace implements vscode.Disposable {
     }
   }
 
+  /** Lazily loads the bundled .NET BCL stubs once (avoiding startup work in empty or non-C# workspaces). */
+  async ensureStubs(notify = true): Promise<void> {
+    if (this.disposed || this.bclStubsLoaded) return;
+    if (this.bclStubsPromise) return this.bclStubsPromise;
+    this.bclStubsPromise = (async () => {
+      try {
+        const entries = await vscode.workspace.fs.readDirectory(this.stubsFolder);
+        if (this.disposed) return;
+        const stubUris = entries
+          .filter(([name, type]) => type === vscode.FileType.File && name.endsWith('.cs'))
+          .map(([name]) => vscode.Uri.joinPath(this.stubsFolder, name));
+        await Promise.all(stubUris.map((u) => this.indexFile(u, 2_000_000, true)));
+        if (!this.disposed) {
+          this.bclStubsLoaded = true;
+          if (notify) this.changed.fire();
+        }
+      } catch (err) {
+        if (!this.disposed) this.log.warn(`Failed to load BCL stubs: ${String(err)}`);
+      } finally {
+        this.bclStubsPromise = undefined;
+      }
+    })();
+    return this.bclStubsPromise;
+  }
+
   async scan(): Promise<void> {
     if (this.disposed) return;
     const seq = ++this.scanSeq;
@@ -969,27 +1001,37 @@ export class Workspace implements vscode.Disposable {
     this.indexing = true;
     const job = (async () => {
       const t0 = Date.now();
-      // 1. Load bundled BCL stubs
-      try {
-        const entries = await vscode.workspace.fs.readDirectory(this.stubsFolder);
-        if (aborted()) return;
-        const stubUris = entries
-          .filter(([name, type]) => type === vscode.FileType.File && name.endsWith('.cs'))
-          .map(([name]) => vscode.Uri.joinPath(this.stubsFolder, name));
-        await Promise.all(stubUris.map((u) => this.indexFile(u, 2_000_000, true)));
-      } catch (err) {
-        if (!this.disposed) this.log.warn(`Failed to load BCL stubs: ${String(err)}`);
-      }
+      const hasFolders = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
+      const excl = hasFolders ? this.excludeGlob() : '';
+
+      // 1. Discover `.csproj` and `.cs` files in parallel (skipping workspace search when no folder is open)
+      const [projUris, files] = hasFolders
+        ? await Promise.all([
+          vscode.workspace.findFiles('**/*.csproj', excl),
+          vscode.workspace.findFiles('**/*.cs', excl),
+        ])
+        : [[] as vscode.Uri[], [] as vscode.Uri[]];
       if (aborted()) return;
 
-      // 2. Index `Directory.Build.props`, `Directory.Packages.props`, and `.csproj` files (evicting removed projects)
+      const openCSharpDocs = vscode.workspace.textDocuments.filter(
+        (td) => !td.isClosed && td.languageId === 'csharp' && isRealDocumentUri(td.uri) && !this.isStubUri(td.uri) && !this.excluded(td.uri),
+      );
+      const hasCSharpContent = projUris.length > 0 || files.length > 0 || openCSharpDocs.length > 0;
+
+      // 2. Load bundled BCL stubs once when the workspace actually contains C# files or projects
+      if (hasCSharpContent) {
+        await this.ensureStubs(false);
+        if (aborted()) return;
+      }
+
+      // 3. Index `Directory.Build.props`, `Directory.Packages.props`, and `.csproj` files (evicting removed projects)
       this.propsFiles.clear();
-      const propsUris = await vscode.workspace.findFiles('**/Directory.{Build,Packages}.props', this.excludeGlob());
-      if (aborted()) return;
-      await Promise.all(propsUris.map((u) => this.indexPropsFile(u)));
-      if (aborted()) return;
-      const projUris = await vscode.workspace.findFiles('**/*.csproj', this.excludeGlob());
-      if (aborted()) return;
+      if (projUris.length > 0) {
+        const propsUris = await vscode.workspace.findFiles('**/Directory.{Build,Packages}.props', excl);
+        if (aborted()) return;
+        await Promise.all(propsUris.map((u) => this.indexPropsFile(u)));
+        if (aborted()) return;
+      }
       const liveProjs = new Set(projUris.map((u) => u.toString()));
       for (const projUri of [...this.index.projects.keys()]) {
         if (!liveProjs.has(projUri)) {
@@ -997,23 +1039,21 @@ export class Workspace implements vscode.Disposable {
           this.projDirCache = undefined;
         }
       }
-      await this.indexProjectsBatched(projUris, aborted);
-      if (aborted()) return;
+      if (projUris.length > 0) {
+        await this.indexProjectsBatched(projUris, aborted);
+        if (aborted()) return;
+      }
       this.pruneNugetStubs();
 
-      // 3. Index open real C# documents immediately (skipping virtual diff/snapshot/chat models, stubs, and excluded files)
+      // 4. Index open real C# documents immediately (skipping virtual diff/snapshot/chat models, stubs, and excluded files)
       for (const key of [...this.open.keys()]) {
         if (this.excluded(vscode.Uri.parse(key))) this.open.delete(key);
       }
-      for (const td of vscode.workspace.textDocuments) {
-        if (!td.isClosed && td.languageId === 'csharp' && isRealDocumentUri(td.uri) && !this.isStubUri(td.uri) && !this.excluded(td.uri)) {
-          this.parseOpen(td);
-        }
+      for (const td of openCSharpDocs) {
+        this.parseOpen(td);
       }
 
-      // 4. Index workspace `.cs` files in batches and evict any previously indexed files now excluded or gone
-      const files = await vscode.workspace.findFiles('**/*.cs', this.excludeGlob());
-      if (aborted()) return;
+      // 5. Index workspace `.cs` files in batches and evict any previously indexed files now excluded or gone
       const liveSet = new Set(files.map((u) => u.toString()));
       for (const [key, info] of [...this.index.files.entries()]) {
         if (!info.isStub && !this.open.has(key) && !liveSet.has(key)) {
@@ -1042,7 +1082,9 @@ export class Workspace implements vscode.Disposable {
 
       this.indexed = true;
       this.indexing = false;
-      this.log.info(`Indexed ${this.workspaceFileCount} workspace files (${this.workspaceSymbolCount} symbols, ${this.index.stubSymbolCount} stub symbols) in ${Date.now() - t0} ms`);
+      if (hasCSharpContent) {
+        this.log.info(`Indexed ${this.workspaceFileCount} workspace files (${this.workspaceSymbolCount} symbols, ${this.index.stubSymbolCount} stub symbols) in ${Date.now() - t0} ms`);
+      }
       this.changed.fire();
     })();
     this.ready = job;

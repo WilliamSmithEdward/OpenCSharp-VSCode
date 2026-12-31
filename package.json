@@ -47,7 +47,9 @@
   "main": "./out/extension.js",
   "l10n": "./l10n",
   "activationEvents": [
+    "onStartupFinished",
     "onLanguage:csharp",
+    "workspaceContains:**/*.cs",
     "workspaceContains:**/*.csproj",
     "workspaceContains:**/*.sln",
     "workspaceContains:**/*.slnx",
@@ -62,7 +64,8 @@
         "opencsharp.test.command",
         "opencsharp.format.command",
         "opencsharp.build.command",
-        "opencsharp.debugger.executable"
+        "opencsharp.debugger.executable",
+        "opencsharp.mcp.enable"
       ]
     }
   },
@@ -902,6 +905,7 @@
             "type": "boolean",
             "order": 0,
             "scope": "window",
+            "restricted": true,
             "default": true,
             "description": "%configuration.MCP.mcp.enable.description%"
           }

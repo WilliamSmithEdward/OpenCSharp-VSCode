@@ -535,8 +535,10 @@ export function validateToolArguments(
       return { ok: false, error: `Missing required argument '${req}' for tool '${def.name}'.` };
     }
   }
+  const cleanArgs = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(args)) {
     if (v === undefined) continue;
+    if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
     const schema = props[k] as JsonSchemaProperty | undefined;
     if (!schema) continue;
     if (schema.type === 'string') {
@@ -557,8 +559,9 @@ export function validateToolArguments(
         return { ok: false, error: `Argument '${k}' must be <= ${schema.maximum}.` };
       }
     }
+    cleanArgs[k] = v;
   }
-  return { ok: true, args };
+  return { ok: true, args: cleanArgs };
 }
 
 function rpcError(id: string | number | null, code: number, message: string, data?: unknown): JsonRpcResponse {
@@ -582,7 +585,14 @@ async function handleSingleMessage(
   const msg = raw as Record<string, unknown>;
   const hasId = 'id' in msg && msg.id !== undefined;
   const id = hasId && (typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null) ? msg.id : null;
-  if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+  if (msg.jsonrpc !== '2.0') {
+    return hasId ? rpcError(id, -32600, 'Invalid Request') : null;
+  }
+  if (typeof msg.method !== 'string') {
+    // Client JSON-RPC responses (`id` + `result` or `error`) are acknowledged with HTTP 202 Accepted
+    if (hasId && ('result' in msg || 'error' in msg)) {
+      return null;
+    }
     return hasId ? rpcError(id, -32600, 'Invalid Request') : null;
   }
 
@@ -754,7 +764,7 @@ export function validateLoopbackHttpRequest(req: {
   if (req.method !== 'POST') {
     return { ok: false, status: 405, allow: 'POST', error: 'Method Not Allowed. Use POST for stateless Streamable HTTP.' };
   }
-  if (req.contentType && !req.contentType.toLowerCase().includes('application/json')) {
+  if (!req.contentType || !req.contentType.toLowerCase().includes('application/json')) {
     return { ok: false, status: 415, error: 'Content-Type must be application/json.' };
   }
   return { ok: true, status: 200 };
